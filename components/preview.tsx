@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { RefreshCw, Maximize2, Minimize2, ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { transform } from 'sucrase';
 import { ProjectFiles, detectProjectStack } from '@/lib/parse-artifact';
 
 interface PreviewProps {
@@ -33,18 +34,16 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
     <div style="text-align:center;max-width:420px;padding:24px;border:1px solid #27272a;border-radius:12px;background:#18181b;">
       <h2 style="margin:0 0 8px;font-size:18px;">Node.js Project</h2>
       <p style="margin:0;font-size:13px;color:#a1a1aa;line-height:1.5;">
-        Backend Node.js / Express code executes inside <strong>WebContainer</strong>. Switch to the <strong>WebContainer</strong> tab above and click <strong>Run</strong> to start the server and view output in the Terminal.
+        Backend Node.js / Express code executes inside <strong>WebContainer</strong>. Switch to the <strong>WebContainer</strong> tab above or use the Terminal below to run your server.
       </p>
     </div>
   </body>
 </html>`;
   }
 
-  // Only treat as pure HTML/CSS/JS if stack is 'html' (not React/Next.js)
   if (stack === 'html' && htmlEntry) {
     let html = htmlEntry.content;
 
-    // Inline local CSS links & collect remaining CSS
     const inlinedCssPaths = new Set<string>();
     html = html.replace(/<link[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (full, href) => {
       const cleanPath = href.replace(/^\.?\//, '');
@@ -68,7 +67,6 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
       }
     }
 
-    // Inline local script tags & collect remaining JS
     const inlinedJsPaths = new Set<string>();
     html = html.replace(/<script[^>]*src=["']([^"']+)["'][^>]*><\/script>/gi, (full, src) => {
       if (/^https?:\/\//i.test(src)) return full;
@@ -104,6 +102,10 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
   return null;
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function buildReactRuntimePreview(files: ProjectFiles): string {
   const cssContent = Object.entries(files)
     .filter(([path]) => path.endsWith('.css'))
@@ -115,16 +117,50 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
     .join('\n');
 
   const sourceFiles: Record<string, string> = {};
+  const compiledModules: Record<string, string> = {};
+  const jsonModules: Record<string, string> = {};
+
   for (const [path, file] of Object.entries(files)) {
     if (
-      /\.(tsx|ts|jsx|js)$/.test(path) &&
-      !path.endsWith('.d.ts') &&
-      !path.endsWith('.config.ts') &&
-      !path.endsWith('.config.js') &&
-      !path.endsWith('.config.mjs') &&
-      !path.endsWith('eslint.config.js')
+      path.endsWith('.d.ts') ||
+      path.endsWith('.config.ts') ||
+      path.endsWith('.config.js') ||
+      path.endsWith('.config.mjs') ||
+      path.endsWith('eslint.config.js') ||
+      path === 'package.json' ||
+      path === 'package-lock.json' ||
+      path.startsWith('tsconfig')
     ) {
+      continue;
+    }
+
+    if (path.endsWith('.json')) {
+      jsonModules[path] = file.content;
+      continue;
+    }
+
+    if (/\.(tsx|ts|jsx|js)$/.test(path)) {
       sourceFiles[path] = file.content;
+      try {
+        const cleaned = file.content.replace(/^(['"])use (?:client|server)\1;?\s*/m, '');
+        const result = transform(cleaned, {
+          filePath: path,
+          transforms: ['typescript', 'jsx', 'imports'],
+          jsxRuntime: 'classic',
+          production: true,
+        });
+        compiledModules[path] = result.code;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return `<!DOCTYPE html>
+<html lang="en">
+  <head><meta charset="UTF-8" /></head>
+  <body style="margin:0;padding:24px;font-family:ui-monospace,Menlo,monospace;background:#0f172a;color:#fecaca;">
+    <h3 style="margin:0 0 8px;color:#f87171;font-size:15px;">Compile Error in ${escapeHtml(path)}</h3>
+    <pre style="white-space:pre-wrap;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);padding:14px;border-radius:8px;font-size:12px;">${escapeHtml(msg)}</pre>
+  </body>
+</html>`;
+      }
     }
   }
 
@@ -135,12 +171,14 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
     'App.tsx',
     'App.jsx',
     'app/page.tsx',
+    'app/page.jsx',
     'src/app/page.tsx',
     'pages/index.tsx',
+    'pages/index.jsx',
   ];
 
-  const entryFile = entryCandidates.find((p) => sourceFiles[p]) || null;
-  const appFile = appCandidates.find((p) => sourceFiles[p]) || Object.keys(sourceFiles)[0] || null;
+  const entryFile = entryCandidates.find((p) => compiledModules[p]) || null;
+  const appFile = appCandidates.find((p) => compiledModules[p]) || Object.keys(compiledModules)[0] || null;
 
   if (!appFile && !entryFile) {
     return `<!DOCTYPE html>
@@ -183,7 +221,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   const titleMatch = htmlShell.match(/<title>([\s\S]*?)<\/title>/i);
   const title = titleMatch?.[1] || 'Crux.ai Live Preview';
 
-  const serializedFiles = JSON.stringify(sourceFiles).replace(/<\/script>/gi, '<\\/script>');
+  const serializedModules = JSON.stringify(compiledModules).replace(/<\/script>/gi, '<\\/script>');
+  const serializedJson = JSON.stringify(jsonModules).replace(/<\/script>/gi, '<\\/script>');
   const serializedExtraImports = JSON.stringify(extraImports);
   const targetEntry = JSON.stringify(entryFile || '');
   const targetApp = JSON.stringify(appFile || '');
@@ -193,9 +232,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${title.replace(/</g, '&lt;')}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <title>${escapeHtml(title)}</title>
+    <script src="https://unpkg.com/tailwindcss-cdn@3.4.10/tailwindcss.js" crossorigin="anonymous"></script>
     <style>
       ${cssContent}
       body { margin: 0; }
@@ -242,31 +280,44 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       window.addEventListener('error', (e) => showError(e.error || e.message));
       window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 
+      async function importWithFallback(primaryUrl, fallbackUrl) {
+        try {
+          return await import(primaryUrl);
+        } catch (err) {
+          if (fallbackUrl) {
+            return await import(fallbackUrl);
+          }
+          throw err;
+        }
+      }
+
       try {
-        const ReactMod = await import('https://esm.sh/react@18.3.1');
-        const ReactDOMClient = await import('https://esm.sh/react-dom@18.3.1/client?deps=react@18.3.1');
-        const ReactJSXRuntime = await import('https://esm.sh/react@18.3.1/jsx-runtime');
-        const LucideReact = await import('https://esm.sh/lucide-react@0.454.0?deps=react@18.3.1');
+        const [ReactMod, ReactDOMClient, ReactJSXRuntime, LucideReact] = await Promise.all([
+          importWithFallback('https://cdn.jsdelivr.net/npm/react@18.3.1/+esm', 'https://esm.sh/react@18.3.1'),
+          importWithFallback('https://cdn.jsdelivr.net/npm/react-dom@18.3.1/client/+esm', 'https://esm.sh/react-dom@18.3.1/client?deps=react@18.3.1'),
+          importWithFallback('https://cdn.jsdelivr.net/npm/react@18.3.1/jsx-runtime/+esm', 'https://esm.sh/react@18.3.1/jsx-runtime'),
+          importWithFallback('https://cdn.jsdelivr.net/npm/lucide-react@0.454.0/+esm', 'https://esm.sh/lucide-react@0.454.0?deps=react@18.3.1'),
+        ]);
 
         const React = ReactMod.default || ReactMod;
         window.React = React;
 
-        // Lightweight Next.js browser shims so Next.js pages render in Instant Preview
         const NextLink = ({ href, children, ...rest }) =>
           React.createElement('a', { href: typeof href === 'string' ? href : '#', ...rest }, children);
         const NextImage = ({ src, alt, ...rest }) =>
           React.createElement('img', { src: typeof src === 'string' ? src : '', alt: alt || '', ...rest });
 
         const externalCache = {
-          'react': Object.assign({}, ReactMod, { default: React }),
-          'react-dom': ReactDOMClient,
-          'react-dom/client': Object.assign({}, ReactDOMClient, { default: ReactDOMClient }),
-          'react/jsx-runtime': ReactJSXRuntime,
-          'lucide-react': LucideReact,
-          'next/link': { default: NextLink },
-          'next/image': { default: NextImage },
-          'next/head': { default: ({ children }) => children || null },
+          'react': Object.assign({}, ReactMod, { default: React, __esModule: true }),
+          'react-dom': Object.assign({}, ReactDOMClient, { __esModule: true }),
+          'react-dom/client': Object.assign({}, ReactDOMClient, { default: ReactDOMClient, __esModule: true }),
+          'react/jsx-runtime': Object.assign({}, ReactJSXRuntime, { __esModule: true }),
+          'lucide-react': Object.assign({}, LucideReact, { __esModule: true }),
+          'next/link': { default: NextLink, __esModule: true },
+          'next/image': { default: NextImage, __esModule: true },
+          'next/head': { default: ({ children }) => children || null, __esModule: true },
           'next/navigation': {
+            __esModule: true,
             useRouter: () => ({ push: () => {}, replace: () => {}, back: () => {}, prefetch: () => {} }),
             usePathname: () => '/',
             useSearchParams: () => new URLSearchParams(),
@@ -277,22 +328,26 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         await Promise.all(
           extraPkgs.map(async (pkg) => {
             try {
-              const mod = await import('https://esm.sh/' + pkg + '?deps=react@18.3.1,react-dom@18.3.1');
-              externalCache[pkg] = mod;
+              const mod = await importWithFallback(
+                'https://cdn.jsdelivr.net/npm/' + pkg + '/+esm',
+                'https://esm.sh/' + pkg + '?deps=react@18.3.1,react-dom@18.3.1'
+              );
+              externalCache[pkg] = Object.assign({}, mod, { default: mod.default || mod, __esModule: true });
             } catch (err) {
               console.warn('Could not load external package:', pkg, err);
             }
           })
         );
 
-        const files = ${serializedFiles};
+        const modules = ${serializedModules};
+        const jsonFiles = ${serializedJson};
         const moduleCache = {};
 
         function resolveFilePath(fromPath, request) {
           let candidate = request;
           if (request.startsWith('@/')) {
             const stripped = request.slice(2);
-            candidate = Object.keys(files).some((k) => k.startsWith('src/')) ? 'src/' + stripped : stripped;
+            candidate = Object.keys(modules).some((k) => k.startsWith('src/')) ? 'src/' + stripped : stripped;
           } else if (request.startsWith('.')) {
             const baseParts = fromPath.split('/').slice(0, -1);
             for (const part of request.split('/')) {
@@ -309,6 +364,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
             candidate + '.ts',
             candidate + '.jsx',
             candidate + '.js',
+            candidate + '.json',
             candidate + '/index.tsx',
             candidate + '/index.ts',
             candidate + '/index.jsx',
@@ -316,7 +372,9 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
           ];
 
           for (const t of tries) {
-            if (Object.prototype.hasOwnProperty.call(files, t)) return t;
+            if (Object.prototype.hasOwnProperty.call(modules, t) || Object.prototype.hasOwnProperty.call(jsonFiles, t)) {
+              return t;
+            }
           }
           return null;
         }
@@ -324,24 +382,19 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         function loadModule(filePath) {
           if (moduleCache[filePath]) return moduleCache[filePath].exports;
 
-          const source = files[filePath];
-          if (typeof source !== 'string') {
+          if (Object.prototype.hasOwnProperty.call(jsonFiles, filePath)) {
+            const parsed = JSON.parse(jsonFiles[filePath]);
+            moduleCache[filePath] = { exports: parsed };
+            return parsed;
+          }
+
+          const compiled = modules[filePath];
+          if (typeof compiled !== 'string') {
             throw new Error('Module not found: ' + filePath);
           }
 
           const module = { exports: {} };
           moduleCache[filePath] = module;
-
-          const cleanedSource = source.replace(/^(['"])use client\\1;?/m, '');
-
-          const transformed = window.Babel.transform(cleanedSource, {
-            filename: filePath,
-            presets: [
-              ['react', { runtime: 'classic' }],
-              ['typescript', { isTSX: filePath.endsWith('x') || filePath.endsWith('.js'), allExtensions: true }],
-            ],
-            plugins: ['transform-modules-commonjs'],
-          }).code;
 
           const localRequire = (req) => {
             if (req.endsWith('.css') || req.endsWith('.scss') || req.endsWith('.svg') || req.endsWith('.png')) {
@@ -353,7 +406,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
             throw new Error('Cannot resolve import "' + req + '" from "' + filePath + '"');
           };
 
-          const fn = new Function('require', 'module', 'exports', 'React', transformed);
+          const fn = new Function('require', 'module', 'exports', 'React', compiled);
           fn(localRequire, module, module.exports, React);
           return module.exports;
         }
@@ -361,15 +414,15 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         const entry = ${targetEntry};
         const app = ${targetApp};
 
-        if (entry && files[entry]) {
-          loadModule(entry);
-        } else if (app && files[app]) {
+        if (app && modules[app]) {
           const appExports = loadModule(app);
           const AppComponent = appExports.default || appExports.App || Object.values(appExports)[0];
           const rootEl = document.getElementById('root');
           if (rootEl && AppComponent) {
             ReactDOMClient.createRoot(rootEl).render(React.createElement(AppComponent));
           }
+        } else if (entry && modules[entry]) {
+          loadModule(entry);
         }
       } catch (err) {
         showError(err);
@@ -391,7 +444,7 @@ export function Preview({ files }: PreviewProps) {
     const html = staticHtml ?? buildReactRuntimePreview(files);
     setPreviewContent(html);
     setRenderKey((k) => k + 1);
-    setTimeout(() => setIsLoading(false), 200);
+    setTimeout(() => setIsLoading(false), 150);
   }, [files]);
 
   useEffect(() => {

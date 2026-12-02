@@ -1,10 +1,12 @@
 'use client';
 
 import { useState, useEffect } from 'react';
+import type { WebContainer } from '@webcontainer/api';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { MonacoEditor } from '@/components/monaco-editor';
 import { Preview } from '@/components/preview';
 import { WebContainerPreview, PreviewStatus } from '@/components/webcontainer-preview';
+import { setExternalServerUrl } from '@/lib/webcontainer';
 import { Terminal } from '@/components/terminal';
 import {
   Code,
@@ -16,6 +18,7 @@ import {
   Box,
   ChevronDown,
   ChevronUp,
+  Play,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ProjectFiles, ConcreteStack } from '@/lib/parse-artifact';
@@ -25,30 +28,47 @@ interface CodeEditorProps {
   activeFile: string | null;
   activeStack?: ConcreteStack | null;
   shellCommands?: string[];
+  shellBatchId?: number;
+  webContainer?: WebContainer;
+  webContainerLoading?: boolean;
+  webContainerError?: Error | null;
   onFileChange: (path: string, content: string) => void;
 }
 
 type ViewMode = 'code' | 'split' | 'preview';
 type PreviewEngine = 'instant' | 'webcontainer';
 
-export function CodeEditor({ files, activeFile, activeStack = null, shellCommands, onFileChange }: CodeEditorProps) {
+export function CodeEditor({
+  files,
+  activeFile,
+  activeStack = null,
+  shellCommands = [],
+  shellBatchId = 0,
+  webContainer,
+  webContainerLoading = false,
+  webContainerError = null,
+  onFileChange,
+}: CodeEditorProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [previewEngine, setPreviewEngine] = useState<PreviewEngine>('instant');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showTerminal, setShowTerminal] = useState(false);
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus>('idle');
   const [webContainerLogs, setWebContainerLogs] = useState<string[]>([]);
+  const [manualRunBatchId, setManualRunBatchId] = useState(0);
 
   useEffect(() => {
     if (activeStack === 'node') {
       setPreviewEngine('webcontainer');
       setShowTerminal(true);
-    } else {
+    } else if (activeStack === 'html') {
       setPreviewEngine('instant');
     }
   }, [activeStack]);
 
   const hasFiles = Object.keys(files).length > 0;
+  const isWebContainerActive =
+    previewEngine === 'webcontainer' && (viewMode === 'split' || viewMode === 'preview');
 
   const getPreviewStatusColor = (status: PreviewStatus) => {
     switch (status) {
@@ -65,32 +85,27 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
     }
   };
 
-  if (!hasFiles) {
-    return (
-      <div className="h-full flex items-center justify-center bg-background/30 backdrop-blur-sm">
-        <div className="text-center text-muted-foreground max-w-sm px-4 space-y-2">
-          <Code className="h-12 w-12 mx-auto mb-2 opacity-40" />
-          <p className="font-medium text-foreground">Blank Project</p>
-          <p className="text-xs leading-relaxed">
-            Your workspace starts empty. Ask the AI Assistant to build something (or choose a stack) and generated files + live preview will appear here.
-          </p>
-        </div>
+  const editorPane = !hasFiles ? (
+    <div className="h-full flex items-center justify-center bg-background/30 backdrop-blur-sm">
+      <div className="text-center text-muted-foreground max-w-sm px-4 space-y-2">
+        <Code className="h-12 w-12 mx-auto mb-2 opacity-40" />
+        <p className="font-medium text-foreground">Blank Project</p>
+        <p className="text-xs leading-relaxed">
+          Your workspace starts empty. Ask the AI Assistant to build something, create files in the Explorer, or open the Terminal below to run npm commands.
+        </p>
       </div>
-    );
-  }
-
-  const editorPane =
-    activeFile && files[activeFile] ? (
-      <MonacoEditor
-        value={files[activeFile].content}
-        language={files[activeFile].language}
-        onChange={(value) => onFileChange(activeFile, value)}
-      />
-    ) : (
-      <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
-        Select a file from the Explorer to edit
-      </div>
-    );
+    </div>
+  ) : activeFile && files[activeFile] ? (
+    <MonacoEditor
+      value={files[activeFile].content}
+      language={files[activeFile].language}
+      onChange={(value) => onFileChange(activeFile, value)}
+    />
+  ) : (
+    <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
+      Select a file from the Explorer to edit
+    </div>
+  );
 
   const previewPane = (
     <div className="h-full flex flex-col">
@@ -101,9 +116,10 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
             size="sm"
             className="h-6 px-2 text-[11px] gap-1"
             onClick={() => setPreviewEngine('instant')}
+            title="Instant Browser Preview (HTML/CSS/JS, React & Next.js)"
           >
             <Zap className="h-3 w-3 text-green-500" />
-            Instant
+            Instant Preview
           </Button>
           <Button
             variant={previewEngine === 'webcontainer' ? 'secondary' : 'ghost'}
@@ -113,6 +129,7 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
               setPreviewEngine('webcontainer');
               setShowTerminal(true);
             }}
+            title="Node.js WebContainer (npm install + npm run dev -- --host)"
           >
             <Box className="h-3 w-3" />
             WebContainer
@@ -127,7 +144,13 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
         <div className={previewEngine === 'webcontainer' ? 'h-full w-full' : 'hidden'}>
           <WebContainerPreview
             files={files}
+            webContainer={webContainer}
+            webContainerLoading={webContainerLoading}
+            webContainerError={webContainerError}
+            isActive={isWebContainerActive}
             shellCommands={shellCommands}
+            shellBatchId={shellBatchId}
+            onFileChange={onFileChange}
             onStatusChange={setPreviewStatus}
             onLogsChange={setWebContainerLogs}
             onSwitchToInstant={() => setPreviewEngine('instant')}
@@ -137,22 +160,23 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
     </div>
   );
 
-  const mainWorkspace =
-    viewMode === 'code' ? (
-      editorPane
-    ) : viewMode === 'preview' ? (
-      previewPane
-    ) : (
-      <ResizablePanelGroup direction="horizontal" className="h-full">
-        <ResizablePanel defaultSize={52} minSize={25}>
-          {editorPane}
-        </ResizablePanel>
-        <ResizableHandle withHandle />
-        <ResizablePanel defaultSize={48} minSize={25}>
-          {previewPane}
-        </ResizablePanel>
-      </ResizablePanelGroup>
-    );
+  const mainWorkspace = !hasFiles ? (
+    editorPane
+  ) : viewMode === 'code' ? (
+    editorPane
+  ) : viewMode === 'preview' ? (
+    previewPane
+  ) : (
+    <ResizablePanelGroup direction="horizontal" className="h-full">
+      <ResizablePanel defaultSize={50} minSize={25}>
+        {editorPane}
+      </ResizablePanel>
+      <ResizableHandle withHandle />
+      <ResizablePanel defaultSize={50} minSize={25}>
+        {previewPane}
+      </ResizablePanel>
+    </ResizablePanelGroup>
+  );
 
   return (
     <div
@@ -170,35 +194,37 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
           </div>
 
           <div className="flex items-center gap-1">
-            <div className="flex items-center rounded-md border border-border/60 p-0.5 bg-background/60">
-              <Button
-                variant={viewMode === 'code' ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-6 px-2 text-xs gap-1"
-                onClick={() => setViewMode('code')}
-              >
-                <Code className="h-3 w-3" />
-                Code
-              </Button>
-              <Button
-                variant={viewMode === 'split' ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-6 px-2 text-xs gap-1"
-                onClick={() => setViewMode('split')}
-              >
-                <Columns2 className="h-3 w-3" />
-                Split
-              </Button>
-              <Button
-                variant={viewMode === 'preview' ? 'secondary' : 'ghost'}
-                size="sm"
-                className="h-6 px-2 text-xs gap-1"
-                onClick={() => setViewMode('preview')}
-              >
-                <Zap className="h-3 w-3" />
-                Preview
-              </Button>
-            </div>
+            {hasFiles && (
+              <div className="flex items-center rounded-md border border-border/60 p-0.5 bg-background/60">
+                <Button
+                  variant={viewMode === 'code' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-6 px-2 text-xs gap-1"
+                  onClick={() => setViewMode('code')}
+                >
+                  <Code className="h-3 w-3" />
+                  Code
+                </Button>
+                <Button
+                  variant={viewMode === 'split' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-6 px-2 text-xs gap-1"
+                  onClick={() => setViewMode('split')}
+                >
+                  <Columns2 className="h-3 w-3" />
+                  Split
+                </Button>
+                <Button
+                  variant={viewMode === 'preview' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className="h-6 px-2 text-xs gap-1"
+                  onClick={() => setViewMode('preview')}
+                >
+                  <Zap className="h-3 w-3" />
+                  Preview
+                </Button>
+              </div>
+            )}
 
             <Button
               variant={showTerminal ? 'secondary' : 'ghost'}
@@ -233,14 +259,36 @@ export function CodeEditor({ files, activeFile, activeStack = null, shellCommand
           <ResizableHandle withHandle />
           <ResizablePanel defaultSize={28} minSize={15} maxSize={55}>
             <div className="h-full flex flex-col border-t border-border/50">
-              <div className="h-7 bg-background/50 border-b border-border/50 flex items-center px-3 shrink-0">
-                <TerminalIcon className="h-3.5 w-3.5 mr-2" />
-                <span className="text-xs font-medium">Terminal</span>
+              <div className="h-7 bg-background/50 border-b border-border/50 flex items-center justify-between px-3 shrink-0">
+                <div className="flex items-center">
+                  <TerminalIcon className="h-3.5 w-3.5 mr-2" />
+                  <span className="text-xs font-medium">Terminal (WebContainer)</span>
+                </div>
+                {shellCommands.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-5 px-2 text-[11px] gap-1"
+                    onClick={() => setManualRunBatchId((id) => Math.max(id, shellBatchId) + 1)}
+                    title={`Run: ${shellCommands.join(' && ')}`}
+                  >
+                    <Play className="h-2.5 w-2.5" />
+                    Run AI Commands
+                  </Button>
+                )}
               </div>
               <div className="flex-1 overflow-hidden">
                 <Terminal
+                  files={files}
                   webContainerLogs={webContainerLogs}
-                  filePaths={Object.keys(files).filter((p) => !p.endsWith('/.folder'))}
+                  autoCommands={shellCommands}
+                  autoCommandsBatch={manualRunBatchId}
+                  shouldAutoRun={manualRunBatchId > 0}
+                  onFileChange={onFileChange}
+                  onServerReady={(url) => {
+                    setExternalServerUrl(url);
+                    setPreviewEngine('webcontainer');
+                  }}
                 />
               </div>
             </div>

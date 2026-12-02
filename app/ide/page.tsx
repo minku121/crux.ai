@@ -21,6 +21,8 @@ import {
   ConcreteStack,
   STACK_LABELS,
 } from '@/lib/parse-artifact';
+import { useWebContainer } from '@/hooks/use-webcontainer';
+import { resetWebContainerSession, syncFilesToWebContainer } from '@/lib/webcontainer';
 
 function loadUploadedProject(): Promise<ProjectFiles | null> {
   return new Promise((resolve) => {
@@ -65,6 +67,13 @@ export default function IDEPage() {
   const [files, setFiles] = useState<ProjectFiles>({});
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [shellCommands, setShellCommands] = useState<string[]>([]);
+  const [shellBatchId, setShellBatchId] = useState(0);
+
+  const {
+    webcontainer,
+    loading: webContainerLoading,
+    error: webContainerError,
+  } = useWebContainer();
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -79,10 +88,24 @@ export default function IDEPage() {
     }
   }, []);
 
+  // Reconcile IDE file changes with WebContainer FS without triggering full server restarts
+  useEffect(() => {
+    if (!webcontainer || Object.keys(files).length === 0) return;
+
+    const timer = setTimeout(() => {
+      syncFilesToWebContainer(webcontainer, files).catch((err) =>
+        console.error('WebContainer sync error:', err)
+      );
+    }, 250);
+
+    return () => clearTimeout(timer);
+  }, [files, webcontainer]);
+
   const handleGenerateFromAI = useCallback(
     (generatedFiles: ProjectFiles, commands?: string[], detectedStack?: ConcreteStack) => {
       if (commands && commands.length > 0) {
         setShellCommands(commands);
+        setShellBatchId((prev) => prev + 1);
       }
 
       if (!generatedFiles || Object.keys(generatedFiles).length === 0) {
@@ -94,9 +117,9 @@ export default function IDEPage() {
 
       const hasRootEntry = Boolean(
         generatedFiles['index.html'] ||
-          generatedFiles['package.json'] ||
-          generatedFiles['server.js'] ||
-          generatedFiles['app/page.tsx']
+        generatedFiles['package.json'] ||
+        generatedFiles['server.js'] ||
+        generatedFiles['app/page.tsx']
       );
 
       if (workspaceStack === null || (stackChanged && hasRootEntry)) {
@@ -120,6 +143,7 @@ export default function IDEPage() {
     setActiveFile(null);
     setWorkspaceStack(null);
     setShellCommands([]);
+    resetWebContainerSession();
   };
 
   const handleDownloadZip = async () => {
@@ -164,7 +188,10 @@ export default function IDEPage() {
   const handleFileChange = (path: string, content: string) => {
     setFiles((prev) => ({
       ...prev,
-      [path]: { ...prev[path], content },
+      [path]: {
+        content,
+        language: prev[path]?.language || getLanguageFromPath(path),
+      },
     }));
   };
 
@@ -246,6 +273,17 @@ export default function IDEPage() {
           <Badge variant="secondary" className="text-[11px]">
             {workspaceStack ? STACK_LABELS[workspaceStack] : 'Blank Project'}
           </Badge>
+          <Badge variant="outline" className="text-[10px] hidden sm:inline-flex items-center gap-1.5">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${webcontainer
+                  ? 'bg-green-500'
+                  : webContainerLoading
+                    ? 'bg-yellow-500 animate-pulse'
+                    : 'bg-red-500'
+                }`}
+            />
+            {webcontainer ? 'Container Ready' : webContainerLoading ? 'Booting Container...' : 'Container Offline'}
+          </Badge>
         </div>
 
         <div className="flex items-center gap-2">
@@ -294,6 +332,10 @@ export default function IDEPage() {
             activeFile={activeFile}
             activeStack={workspaceStack}
             shellCommands={shellCommands}
+            shellBatchId={shellBatchId}
+            webContainer={webcontainer}
+            webContainerLoading={webContainerLoading}
+            webContainerError={webContainerError}
             onFileChange={handleFileChange}
           />
         </ResizablePanel>

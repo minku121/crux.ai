@@ -36,19 +36,29 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
       return `TARGET STACK: React + Vite + TypeScript + Tailwind CSS.
 - Set stack="react" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="react">.
 - Use React 18 functional components, Tailwind CSS classes, and lucide-react icons.
-- Include package.json, index.html, src/main.tsx, src/index.css, and src/App.tsx (plus modular src/components/* files).`;
+- Use ONLY real, verified npm version ranges in package.json (for example: "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^0.454.0", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "tailwindcss": "^3.4.1", "postcss": "^8.4.35", "autoprefixer": "^10.4.18", "typescript": "^5.5.3"). NEVER guess nonexistent patch versions like .12 on @types/react-dom.
+- Include package.json ("scripts": { "dev": "vite --host", "build": "vite build" }), vite.config.ts, index.html, src/main.tsx, src/index.css, and src/App.tsx (plus modular src/components/* files).
+- Include clean shell commands at the end:
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm run dev</boltAction>`;
 
     case 'nextjs':
       return `TARGET STACK: Next.js (App Router) + TypeScript + Tailwind CSS.
 - Set stack="nextjs" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="nextjs">.
-- Include package.json (with next, react, react-dom, tailwindcss, lucide-react), app/layout.tsx, app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
-- Mark interactive client components with 'use client'; at the top.`;
+- Include package.json (with next, react, react-dom, tailwindcss, lucide-react, "scripts": { "dev": "next dev", "build": "next build", "start": "next start" }), app/layout.tsx, app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
+- Mark interactive client components with 'use client'; at the top.
+- Include clean shell commands:
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm run dev</boltAction>`;
 
     case 'node':
       return `TARGET STACK: Node.js (+ Express if web/API server).
 - Set stack="node" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="node">.
+- Use pure-JS packages compatible with WebContainer (e.g., express, cors, uuid — NEVER sqlite3/bcrypt/sharp native bindings).
 - Include package.json with dependencies and "scripts": { "dev": "node server.js", "start": "node server.js" }, plus server.js (or index.js), and public/index.html if the app has a web frontend.
-- Include <boltAction type="shell">npm install</boltAction> and <boltAction type="shell">npm start</boltAction> when dependencies are used.`;
+- ALWAYS include explicit shell commands at the end (one command per tag):
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm start</boltAction>`;
 
     case 'auto':
     default:
@@ -60,7 +70,7 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   - Choose "node" (Node.js / Express) when the user asks for a backend server, REST API, CLI tool, or Node.js script (include public/index.html if a UI is helpful).
 - If the user is asking for an incremental change to the existing <current_workspace_files>, keep the existing stack unless they ask to switch.
 - ALWAYS declare your chosen stack on the opening tag: <boltArtifact id="..." title="..." stack="html|react|nextjs|node">.
-- ALWAYS output all root entry files required for your chosen stack (e.g., package.json + entry file for react/nextjs/node, or index.html + styles.css + script.js for html).`;
+- ALWAYS output all root entry files required for your chosen stack AND clean <boltAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
   }
 }
 
