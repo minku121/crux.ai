@@ -50,7 +50,7 @@ export function SimpleCodeEditor({ value, language, onChange }: SimpleCodeEditor
               height: "100%",
               language: language === "tsx" ? "typescript" : language,
               value: value,
-              theme: theme === "dark" || theme === "glassy" ? "vs-dark" : "vs-light",
+              theme: theme === "dark" || theme.endsWith("-dark") ? "vs-dark" : "vs-light",
               onChange: (val: string | undefined) => onChange(val || ""),
               options: {
                 fontSize: 14,
@@ -84,8 +84,8 @@ export function SimpleCodeEditor({ value, language, onChange }: SimpleCodeEditor
                 font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
                 font-size: 14px;
                 padding: 16px;
-                background: ${theme === "dark" || theme === "glassy" ? "#1e1e1e" : "#ffffff"};
-                color: ${theme === "dark" || theme === "glassy" ? "#d4d4d4" : "#000000"};
+                background: ${theme === "dark" || theme.endsWith("-dark") ? "#1e1e1e" : "#ffffff"};
+                color: ${theme === "dark" || theme.endsWith("-dark") ? "#d4d4d4" : "#000000"};
               "
               spellcheck="false"
             >${value}</textarea>

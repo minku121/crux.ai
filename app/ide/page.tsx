@@ -1,93 +1,133 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import Link from 'next/link';
 import { FileExplorer } from '@/components/file-explorer';
 import { CodeEditor } from '@/components/code-editor';
 import { Button } from '@/components/ui/button';
-import { Download, Code2 } from 'lucide-react';
+import { Badge } from '@/components/ui/badge';
+import { Download, Code2, Trash2 } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { AIChat } from '@/components/ai-chat';
 import JSZip from 'jszip';
 import { saveAs } from 'file-saver';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
-import { motion } from "framer-motion";
+import {
+  getLanguageFromPath,
+  pickPrimaryFile,
+  detectProjectStack,
+  ProjectFiles,
+  TechStack,
+  ConcreteStack,
+  STACK_LABELS,
+} from '@/lib/parse-artifact';
 
-
-const parseAIResponse = (response: string) => {
-  const decode = (html: string) =>
-    html
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&amp;/g, '&');
-
-  const extractContentInsideViteApp = (xml: string): string => {
-    const match = xml.match(/<ViteReactApp[^>]*>([\s\S]*?)<\/ViteReactApp>/);
-    if (!match) return xml;
-    return match[1];
-  };
-
-  const parseDirectory = (content: string, parentPath = ''): any[] => {
-    const result: any[] = [];
-
-    const directoryRegex = /<DirectoryBlock name="([^"]+)"[^>]*>([\s\S]*?)<\/DirectoryBlock>/g;
-    let dirMatch;
-    while ((dirMatch = directoryRegex.exec(content))) {
-      const folderName = dirMatch[1];
-      const folderContent = dirMatch[2];
-      const children = parseDirectory(folderContent, parentPath ? `${parentPath}/${folderName}` : folderName);
-
-      result.push({
-        type: 'folder',
-        name: folderName,
-        children
-      });
+function loadUploadedProject(): Promise<ProjectFiles | null> {
+  return new Promise((resolve) => {
+    try {
+      const method = sessionStorage.getItem('uploadedProject_method');
+      if (method === 'sessionStorage') {
+        const chunkCount = Number.parseInt(sessionStorage.getItem('uploadedProject_chunks') || '0', 10);
+        if (chunkCount > 0) {
+          let raw = '';
+          for (let i = 0; i < chunkCount; i++) {
+            raw += sessionStorage.getItem(`uploadedProject_chunk_${i}`) || '';
+          }
+          resolve(JSON.parse(raw));
+          return;
+        }
+      } else if (method === 'indexedDB') {
+        const req = indexedDB.open('ModernIDE', 1);
+        req.onerror = () => resolve(null);
+        req.onsuccess = (event) => {
+          const db = (event.target as IDBOpenDBRequest).result;
+          if (!db.objectStoreNames.contains('projects')) {
+            resolve(null);
+            return;
+          }
+          const tx = db.transaction(['projects'], 'readonly');
+          const getReq = tx.objectStore('projects').get('uploadedProject');
+          getReq.onsuccess = () => resolve(getReq.result?.data || null);
+          getReq.onerror = () => resolve(null);
+        };
+        return;
+      }
+      resolve(null);
+    } catch {
+      resolve(null);
     }
+  });
+}
 
-    const codeBlockRegex = /<CodeBlock name="([^"]+)" language="([^"]+)"[^>]*><!\[CDATA\[([\s\S]*?)\]\]><\/CodeBlock>/g;
-    let codeMatch;
-    while ((codeMatch = codeBlockRegex.exec(content))) {
-      const filename = codeMatch[1];
-      const language = codeMatch[2];
-      const fileContent = decode(codeMatch[3]);
-
-      result.push({
-        type: 'file',
-        name: filename,
-        content: fileContent,
-        language
-      });
-    }
-
-    return result;
-  };
-
-  const inner = extractContentInsideViteApp(response);
-  const parsed = parseDirectory(inner);
-
-  return parsed;
-};
-
-export default function GenerateProject() {
-  const [loading, setLoading] = useState(false);
-  const [files, setFiles] = useState<Record<string, { content: string; language: string }>>({});
+export default function IDEPage() {
+  const [selectedStack, setSelectedStack] = useState<TechStack>('auto');
+  const [workspaceStack, setWorkspaceStack] = useState<ConcreteStack | null>(null);
+  const [files, setFiles] = useState<ProjectFiles>({});
   const [activeFile, setActiveFile] = useState<string | null>(null);
+  const [shellCommands, setShellCommands] = useState<string[]>([]);
 
-  const handleGenerateFromAI = (responseFiles: Record<string, { content: string; language: string }>) => {
-    if (!responseFiles || Object.keys(responseFiles).length === 0) {
-      console.warn('[handleGenerateFromAI] No files generated from AI');
-      return;
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('source') === 'upload') {
+      loadUploadedProject().then((uploaded) => {
+        if (uploaded && Object.keys(uploaded).length > 0) {
+          setFiles(uploaded);
+          setActiveFile(pickPrimaryFile(uploaded));
+          setWorkspaceStack(detectProjectStack(uploaded));
+        }
+      });
     }
+  }, []);
 
-    setFiles(responseFiles);
-    const first = Object.keys(responseFiles)[0];
-    if (first) {
-      setActiveFile(first);
-    }
+  const handleGenerateFromAI = useCallback(
+    (generatedFiles: ProjectFiles, commands?: string[], detectedStack?: ConcreteStack) => {
+      if (commands && commands.length > 0) {
+        setShellCommands(commands);
+      }
+
+      if (!generatedFiles || Object.keys(generatedFiles).length === 0) {
+        return;
+      }
+
+      const nextStack = detectedStack || detectProjectStack(generatedFiles);
+      const stackChanged = workspaceStack !== null && nextStack !== workspaceStack;
+
+      const hasRootEntry = Boolean(
+        generatedFiles['index.html'] ||
+          generatedFiles['package.json'] ||
+          generatedFiles['server.js'] ||
+          generatedFiles['app/page.tsx']
+      );
+
+      if (workspaceStack === null || (stackChanged && hasRootEntry)) {
+        setFiles(generatedFiles);
+      } else {
+        setFiles((prev) => ({ ...prev, ...generatedFiles }));
+      }
+
+      setWorkspaceStack(nextStack);
+
+      const primary = pickPrimaryFile(generatedFiles);
+      if (primary) {
+        setActiveFile(primary);
+      }
+    },
+    [workspaceStack]
+  );
+
+  const handleClearWorkspace = () => {
+    setFiles({});
+    setActiveFile(null);
+    setWorkspaceStack(null);
+    setShellCommands([]);
   };
 
   const handleDownloadZip = async () => {
-    if (Object.keys(files).length === 0) {
+    const exportableEntries = Object.entries(files).filter(
+      ([path]) => !path.endsWith('/.folder') && !path.startsWith('__')
+    );
+
+    if (exportableEntries.length === 0) {
       alert('No files to download');
       return;
     }
@@ -95,23 +135,24 @@ export default function GenerateProject() {
     try {
       const zip = new JSZip();
 
-      Object.entries(files).forEach(([path, { content }]) => {
-        const pathParts = path.split('/');
-        const fileName = pathParts.pop()!;
+      exportableEntries.forEach(([path, { content }]) => {
+        const pathParts = path.split('/').filter(Boolean);
+        const fileName = pathParts.pop();
+        if (!fileName) return;
         const folderPath = pathParts.join('/');
-        let folder = zip;
+        let folder: JSZip | null = zip;
 
         if (folderPath) {
-          folderPath.split('/').forEach(p => {
-            folder = folder.folder(p) || folder;
+          folderPath.split('/').forEach((p) => {
+            folder = folder?.folder(p) || folder;
           });
         }
 
-        folder.file(fileName, content);
+        folder?.file(fileName, content);
       });
 
       const zipContent = await zip.generateAsync({ type: 'blob' });
-      saveAs(zipContent, 'project-files.zip');
+      saveAs(zipContent, `crux-${workspaceStack || 'blank'}-project.zip`);
     } catch (err) {
       console.error('Zip error:', err);
       alert('Error creating zip');
@@ -119,120 +160,122 @@ export default function GenerateProject() {
   };
 
   const handleFileSelect = (path: string) => setActiveFile(path);
-  const handleFileChange = (path: string, content: string) => {
-    setFiles(prev => ({
-      ...prev,
-      [path]: { ...prev[path], content }
-    }));
-  };
-  const handleFileCreate = (path: string, content: string) => {
-    setFiles(prev => ({
-      ...prev,
-      [path]: { content, language: getLanguageFromFile(path) }
-    }));
-  };
-  const handleFileDelete = (path: string) => {
-    setFiles(prev => {
-      const newFiles = { ...prev };
-      delete newFiles[path];
-      return newFiles;
-    });
 
-    if (activeFile === path) {
-      const remaining = Object.keys(files);
-      setActiveFile(remaining.length > 0 ? remaining[0] : null);
+  const handleFileChange = (path: string, content: string) => {
+    setFiles((prev) => ({
+      ...prev,
+      [path]: { ...prev[path], content },
+    }));
+  };
+
+  const handleFileCreate = (path: string, content: string) => {
+    const nextFiles = {
+      ...files,
+      [path]: { content, language: getLanguageFromPath(path) },
+    };
+    setFiles(nextFiles);
+    setActiveFile(path);
+    setWorkspaceStack(detectProjectStack(nextFiles));
+  };
+
+  const handleFileDelete = (path: string) => {
+    const newFiles = { ...files };
+    delete newFiles[path];
+    setFiles(newFiles);
+    if (Object.keys(newFiles).length === 0) {
+      setActiveFile(null);
+      setWorkspaceStack(null);
+    } else if (activeFile === path) {
+      setActiveFile(pickPrimaryFile(newFiles));
     }
   };
+
   const handleFileRename = (oldPath: string, newPath: string) => {
-    setFiles(prev => {
-      const newFiles = { ...prev };
-      newFiles[newPath] = newFiles[oldPath];
+    const newFiles = { ...files };
+    if (newFiles[oldPath]) {
+      newFiles[newPath] = {
+        ...newFiles[oldPath],
+        language: getLanguageFromPath(newPath),
+      };
       delete newFiles[oldPath];
-      return newFiles;
-    });
+    }
+    setFiles(newFiles);
 
     if (activeFile === oldPath) {
       setActiveFile(newPath);
     }
   };
+
   const handleFolderCreate = (path: string) => {
-    const folderExists = Object.keys(files).some(file => file.startsWith(`${path}/`));
+    const folderExists = Object.keys(files).some((file) => file.startsWith(`${path}/`));
     if (!folderExists) {
-      setFiles(prev => ({
+      setFiles((prev) => ({
         ...prev,
         [`${path}/.folder`]: {
           content: '// folder placeholder',
-          language: 'plaintext'
-        }
+          language: 'plaintext',
+        },
       }));
     }
   };
-  const handleFolderDelete = (path: string) => {
-    setFiles(prev => {
-      const newFiles = { ...prev };
-      for (const key of Object.keys(newFiles)) {
-        if (key.startsWith(`${path}/`)) delete newFiles[key];
-      }
-      return newFiles;
-    });
 
-    if (activeFile?.startsWith(`${path}/`)) {
-      const remaining = Object.keys(files);
-      setActiveFile(remaining.length > 0 ? remaining[0] : null);
+  const handleFolderDelete = (path: string) => {
+    const newFiles = { ...files };
+    for (const key of Object.keys(newFiles)) {
+      if (key.startsWith(`${path}/`)) delete newFiles[key];
+    }
+    setFiles(newFiles);
+    if (Object.keys(newFiles).length === 0) {
+      setActiveFile(null);
+      setWorkspaceStack(null);
+    } else if (activeFile?.startsWith(`${path}/`)) {
+      setActiveFile(pickPrimaryFile(newFiles));
     }
   };
 
   return (
-    <div className="flex flex-col h-screen">
-    
+    <div className="flex flex-col h-screen overflow-hidden bg-background">
+      <header className="h-12 px-4 border-b flex justify-between items-center bg-background/95 backdrop-blur-sm shrink-0">
+        <div className="flex items-center gap-3">
+          <Link href="/" className="flex items-center gap-2 hover:opacity-85 transition-opacity">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary">
+              <Code2 className="h-4 w-4 text-primary-foreground" />
+            </div>
+            <span className="font-semibold text-sm">Crux.ai</span>
+          </Link>
+          <Badge variant="secondary" className="text-[11px]">
+            {workspaceStack ? STACK_LABELS[workspaceStack] : 'Blank Project'}
+          </Badge>
+        </div>
 
-    
-      <motion.div 
-        className="p-4 border-b flex justify-between items-center fixed top-0 left-0 right-0 z-50 bg-background"
-        initial={{ y: -100, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ type: "spring", stiffness: 300, damping: 30 }}
-      >
-        <motion.div 
-          className="flex items-center gap-2"
-          whileHover={{ scale: 1.05 }}
-          whileTap={{ scale: 0.95 }}
-        >
-          <motion.div 
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-primary"
-            whileHover={{ rotate: 5 }}
-          >
-            <Code2 className="h-4 w-4 text-primary-foreground" />
-          </motion.div>
-          <motion.span 
-            className="font-semibold"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.2 }}
-          >
-            Crux.ai
-          </motion.span>
-        </motion.div>
-        <motion.div 
-          className="flex items-center gap-2"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ delay: 0.3 }}
-        >
+        <div className="flex items-center gap-2">
           <ThemeToggle />
-          <motion.div whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }}>
-            <Button onClick={handleDownloadZip} disabled={!Object.keys(files).length} variant="outline">
-              <Download className="h-4 w-4 mr-2" />
-              Download
-            </Button>
-          </motion.div>
-        </motion.div>
-      </motion.div>
-      <div className="h-16"></div> {/* Spacer for fixed header */}
+          <Button
+            onClick={handleClearWorkspace}
+            disabled={!Object.keys(files).length}
+            variant="ghost"
+            size="sm"
+            className="h-8 text-xs"
+            title="Clear all files to a blank project"
+          >
+            <Trash2 className="h-3.5 w-3.5 mr-1.5" />
+            Clear
+          </Button>
+          <Button
+            onClick={handleDownloadZip}
+            disabled={!Object.keys(files).length}
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs"
+          >
+            <Download className="h-3.5 w-3.5 mr-1.5" />
+            Download
+          </Button>
+        </div>
+      </header>
 
-      {/* Body */}
       <ResizablePanelGroup direction="horizontal" className="flex-1 overflow-hidden">
-        <ResizablePanel defaultSize={20} minSize={15} maxSize={30}>
+        <ResizablePanel defaultSize={18} minSize={14} maxSize={28}>
           <FileExplorer
             files={files}
             activeFile={activeFile}
@@ -245,29 +288,25 @@ export default function GenerateProject() {
           />
         </ResizablePanel>
         <ResizableHandle withHandle />
-        <ResizablePanel defaultSize={55}>
+        <ResizablePanel defaultSize={57} minSize={35}>
           <CodeEditor
             files={files}
             activeFile={activeFile}
+            activeStack={workspaceStack}
+            shellCommands={shellCommands}
             onFileChange={handleFileChange}
           />
         </ResizablePanel>
         <ResizableHandle withHandle />
-        <ResizablePanel defaultSize={25} minSize={20}>
-          <AIChat onGenerateFiles={handleGenerateFromAI} />
+        <ResizablePanel defaultSize={25} minSize={20} maxSize={40}>
+          <AIChat
+            files={files}
+            selectedStack={selectedStack}
+            onStackChange={setSelectedStack}
+            onGenerateFiles={handleGenerateFromAI}
+          />
         </ResizablePanel>
       </ResizablePanelGroup>
     </div>
   );
-}
-
-function getLanguageFromFile(filename: string): string {
-  if (filename.endsWith('.tsx')) return 'typescript';
-  if (filename.endsWith('.ts')) return 'typescript';
-  if (filename.endsWith('.js')) return 'javascript';
-  if (filename.endsWith('.jsx')) return 'javascript';
-  if (filename.endsWith('.json')) return 'json';
-  if (filename.endsWith('.css')) return 'css';
-  if (filename.endsWith('.md')) return 'markdown';
-  return 'plaintext';
 }

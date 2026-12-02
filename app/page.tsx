@@ -9,16 +9,16 @@ import Link from "next/link"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { CodeSimulation } from "@/components/code-simulation"
 import { motion, AnimatePresence } from "framer-motion"
-import { useTheme } from "next-themes";
+import { useTheme } from "@/components/theme-provider";
 
 import Dotbg from "@/components/react-bits/dotbg"
 export default function LandingPage() {
   const [isHovered, setIsHovered] = useState<string | null>(null)
-  const { resolvedTheme } = useTheme();
+  const { theme } = useTheme();
 
   // Auto-detectable dot colors based on theme
 
-  const themeKey = resolvedTheme === "dark" ? "dark" : "light";
+  const themeKey = theme === "dark" || theme.endsWith("-dark") ? "dark" : "light";
  
 
   const features = [
@@ -103,9 +103,9 @@ export default function LandingPage() {
               animate={{ opacity: 1, scale: 1 }}
               transition={{ delay: 0.3, duration: 0.3 }}
             >
-              <Link href="/auth">
+              <Link href="/get-started">
                 <Button variant="outline" size="sm">
-                  Sign In
+                  Templates & Upload
                 </Button>
               </Link>
             </motion.div>
@@ -115,9 +115,9 @@ export default function LandingPage() {
               transition={{ delay: 0.4, duration: 0.3 }}
               whileHover={{ scale: 1.05 }}
             >
-              <Link href="/auth">
+              <Link href="/ide">
                 <Button size="sm">
-                  Get Started
+                  Open IDE
                   <motion.div
                     animate={{ x: [0, 5, 0] }}
                     transition={{ repeat: Infinity, repeatDelay: 2, duration: 1 }}
@@ -195,7 +195,7 @@ export default function LandingPage() {
             transition={{ duration: 0.7, delay: 1 }}
           >
             <motion.div whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }}>
-              <Link href="/auth">
+              <Link href="/ide">
                 <Button size="lg" className="text-lg px-8">
                   <motion.div
                     animate={{ rotate: [0, 5, 0] }}
@@ -324,9 +324,9 @@ export default function LandingPage() {
             whileHover={{ scale: 1.05 }}
             whileTap={{ scale: 0.95 }}
           >
-            <Link href="/auth">
+            <Link href="/ide">
               <Button size="lg" className="text-lg px-12">
-                Get Started for Free
+                Launch IDE Now
                 <motion.div
                   animate={{ x: [0, 5, 0] }}
                   transition={{ repeat: Infinity, repeatDelay: 1.5, duration: 0.8 }}

@@ -2,7 +2,7 @@
 import React, { useRef, useEffect, useCallback, useMemo } from 'react';
 import { gsap } from 'gsap';
 import { InertiaPlugin } from 'gsap/InertiaPlugin';
-import { useTheme } from 'next-themes';
+import { useTheme } from '@/components/theme-provider';
 
 gsap.registerPlugin(InertiaPlugin);
 
@@ -72,7 +72,8 @@ const Dotbg: React.FC<DotGridProps> = ({
   className = '',
   style,
 }) => {
-  const { resolvedTheme } = useTheme();
+  const { theme } = useTheme();
+  const resolvedTheme = theme === 'dark' || theme.endsWith('-dark') ? 'dark' : 'light';
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dotsRef = useRef<Dot[]>([]);

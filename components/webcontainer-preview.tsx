@@ -1,66 +1,90 @@
-"use client";
+'use client';
 
-import { useState, useEffect, useRef } from "react";
-import { WebContainer } from "@webcontainer/api";
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { WebContainer, WebContainerProcess } from '@webcontainer/api';
 import {
   RefreshCw,
   Maximize2,
+  Minimize2,
   Play,
   Square,
-  TerminalIcon,
   AlertCircle,
   Loader2,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+} from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { ProjectFiles } from '@/lib/parse-artifact';
 
 let webContainerPromise: Promise<WebContainer> | null = null;
 
 interface WebContainerPreviewProps {
-  files: Record<string, { content: string; language: string }>;
-  shellCommands?: string[][];
-  onStatusChange?: (status: "idle" | "booting" | "installing" | "running" | "error") => void;
+  files: ProjectFiles;
+  shellCommands?: string[];
+  onStatusChange?: (status: PreviewStatus) => void;
   onLogsChange?: (logs: string[]) => void;
+  onSwitchToInstant?: () => void;
 }
 
-type AppType = "next" | "vite" | "html" | null;
-type PreviewStatus = "idle" | "booting" | "installing" | "running" | "error";
+type AppType = 'next' | 'vite' | 'node' | 'html' | null;
+export type PreviewStatus = 'idle' | 'booting' | 'installing' | 'running' | 'error';
 
-export function WebContainerPreview({ files, shellCommands: propShellCommands, onStatusChange, onLogsChange }: WebContainerPreviewProps) {
+function splitCommandArgs(cmdLine: string): string[] {
+  const cmdRegex = /(?:[^\s'"]+|"[^"]*"|'[^']*')+/g;
+  const matches = cmdLine.trim().match(cmdRegex) || [];
+  return matches.map((arg) => {
+    if ((arg.startsWith('"') && arg.endsWith('"')) || (arg.startsWith("'") && arg.endsWith("'"))) {
+      return arg.slice(1, -1);
+    }
+    return arg;
+  });
+}
+
+export function WebContainerPreview({
+  files,
+  shellCommands: propShellCommands,
+  onStatusChange,
+  onLogsChange,
+  onSwitchToInstant,
+}: WebContainerPreviewProps) {
   const [url, setUrl] = useState<string | null>(null);
-  const [status, setStatus] = useState<PreviewStatus>("idle");
+  const [status, setStatus] = useState<PreviewStatus>('idle');
   const [isUpdatingFiles, setIsUpdatingFiles] = useState(false);
   const [appType, setAppType] = useState<AppType>(null);
-  const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const webContainerRef = useRef<WebContainer | null>(null);
-  const processRef = useRef<any>(null);
+  const processRef = useRef<WebContainerProcess | null>(null);
+  const logsRef = useRef<string[]>([]);
+  const prevFilesRef = useRef<ProjectFiles>({});
+  const hasStartedRef = useRef(false);
 
-  const addLog = (msg: string) => {
-    const formattedLog = `${new Date().toLocaleTimeString()}: ${msg}`;
-    const updatedLogs = [...logs.slice(-99), formattedLog];
-    setLogs(updatedLogs);
-    onLogsChange?.(updatedLogs);
-  
-  };
+  const addLog = useCallback(
+    (msg: string) => {
+      const formattedLog = `${new Date().toLocaleTimeString()}: ${msg}`;
+      const updatedLogs = [...logsRef.current.slice(-99), formattedLog];
+      logsRef.current = updatedLogs;
+      onLogsChange?.(updatedLogs);
+    },
+    [onLogsChange]
+  );
 
-  const updateStatus = (newStatus: PreviewStatus) => {
-    setStatus(newStatus);
-    onStatusChange?.(newStatus);
-  };
+  const updateStatus = useCallback(
+    (newStatus: PreviewStatus) => {
+      setStatus(newStatus);
+      onStatusChange?.(newStatus);
+    },
+    [onStatusChange]
+  );
 
-  const convertToFileTree = (filesObj: Record<string, { content: string; language: string }>) => {
-    const tree: any = {};
+  const convertToFileTree = (filesObj: ProjectFiles) => {
+    const tree: Record<string, any> = {};
     Object.entries(filesObj).forEach(([path, { content }]) => {
-      if (path.includes("node_modules/")) return;
-      if (content.startsWith('// Binary file:') && !path.endsWith('.ico')) {
-        addLog(`Skipping binary file: ${path}`);
-        return;
-      }
-      const parts = path.split("/");
+      if (path.includes('node_modules/') || path.endsWith('/.folder') || path.startsWith('__')) return;
+      if (content.startsWith('// Binary file:') && !path.endsWith('.ico')) return;
+
+      const parts = path.split('/').filter(Boolean);
       let current = tree;
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
@@ -76,399 +100,378 @@ export function WebContainerPreview({ files, shellCommands: propShellCommands, o
     return tree;
   };
 
-  const detectAppType = (files: Record<string, { content: string; language: string }>): AppType => {
+  const detectAppType = (projectFiles: ProjectFiles): AppType => {
     try {
-      const pkgPath = Object.keys(files).find((p) => p.endsWith("package.json"));
+      const pkgPath = Object.keys(projectFiles).find((p) => p === 'package.json' || p.endsWith('/package.json'));
       if (pkgPath) {
-        const pkg = JSON.parse(files[pkgPath].content);
+        const pkg = JSON.parse(projectFiles[pkgPath].content);
         const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-        if (deps?.next) return "next";
-        if (deps?.vite) return "vite";
+        if (deps?.next) return 'next';
+        if (deps?.vite) return 'vite';
+        if (deps?.express || deps?.fastify || pkg.scripts?.start || pkg.scripts?.dev || pkg.main) return 'node';
       }
-      if (Object.keys(files).some((p) => p.endsWith(".html"))) return "html";
+      if (projectFiles['server.js'] || (projectFiles['index.js'] && !projectFiles['index.html'])) return 'node';
+      if (Object.keys(projectFiles).some((p) => p.endsWith('.html'))) return 'html';
       return null;
-    } catch (err) {
-      console.error("App type detection failed:", err);
+    } catch {
       return null;
     }
   };
 
-  // Helper to extract shell commands from AI response (boltAction type="shell")
-  function extractShellCommands(files: Record<string, { content: string; language: string }>): string[][] {
-    const shellCommands: string[][] = [];
-    
-    // Process shell command files
-    Object.entries(files).forEach(([path, { content, language }]) => {
-      // Accept any file path, but only if language is 'shell' or path is '__shell__' or ends with '.sh'
-      if (language === 'shell' || path.startsWith('__shell__') || path.endsWith('.sh')) {
-        // Split content by lines and process each line
-        content.split('\n').forEach(line => {
-          const trimmed = line.trim();
-          // Skip empty lines and comments
-          if (trimmed && !trimmed.startsWith('#')) {
-            try {
-              // Improved regex to handle quoted arguments with both single and double quotes
-              // This handles: normal args, "double quoted args", and 'single quoted args'
-              const cmdRegex = /(?:[^\s'"]+|"[^"]*"|'[^']*')+/g;
-              const matches = trimmed.match(cmdRegex) || [];
-              
-              // Process each argument to remove quotes properly
-              const processedArgs = matches.map(arg => {
-                // Remove surrounding quotes (both single and double)
-                if ((arg.startsWith('"') && arg.endsWith('"')) || 
-                    (arg.startsWith('\'') && arg.endsWith('\'')))
-                  return arg.slice(1, -1);
-                return arg;
-              });
-              
-              // Only add non-empty commands
-              if (processedArgs.length > 0) {
-                shellCommands.push(processedArgs);
-              }
-            } catch (e) {
-              // If parsing fails, try a simpler approach as fallback
-              console.warn('Command parsing error, using fallback:', e);
-              const simpleSplit = trimmed.split(/\s+/);
-              shellCommands.push(simpleSplit);
-            }
-          }
-        });
+  const buildCommandQueue = (projectFiles: ProjectFiles, detected: AppType): string[][] => {
+    const commands: string[][] = [];
+
+    if (propShellCommands && propShellCommands.length > 0) {
+      for (const rawLine of propShellCommands) {
+        for (const segment of rawLine.split('&&')) {
+          const parsed = splitCommandArgs(segment);
+          if (parsed.length > 0) commands.push(parsed);
+        }
       }
-    });
-    
-    // Add default npm install if no commands were found but package.json exists
-    if (shellCommands.length === 0 && Object.keys(files).some(path => path.endsWith('package.json'))) {
-      addLog('📦 No shell commands found but package.json exists. Adding default npm install.');
-      shellCommands.push(['npm', 'install', '--no-fund', '--no-audit', '--loglevel=error']);
-      shellCommands.push(['npm', 'run', 'dev']);
     }
-    
-    // Log the extracted commands for debugging
-    if (shellCommands.length > 0) {
-      addLog(`📋 Extracted ${shellCommands.length} shell commands:`);
-      shellCommands.forEach(cmd => addLog(`  $ ${cmd.join(' ')}`));
-    } else {
-      addLog('⚠️ No shell commands extracted from AI response');
+
+    if (commands.length === 0) {
+      if (detected === 'html') {
+        commands.push([
+          'node',
+          '-e',
+          "const http=require('http'),fs=require('fs'),path=require('path');const mime={'.html':'text/html','.css':'text/css','.js':'application/javascript','.json':'application/json','.svg':'image/svg+xml'};http.createServer((req,res)=>{let p=path.join(process.cwd(),req.url==='/'?'index.html':req.url.split('?')[0]);if(!fs.existsSync(p))p=path.join(process.cwd(),'index.html');res.setHeader('Content-Type',mime[path.extname(p)]||'text/plain');fs.createReadStream(p).pipe(res);}).listen(4173,()=>console.log('Static server running on 4173'));",
+        ]);
+      } else if (detected === 'node') {
+        const pkgFile = projectFiles['package.json'];
+        if (pkgFile) {
+          try {
+            const pkg = JSON.parse(pkgFile.content);
+            const hasDeps =
+              Object.keys(pkg.dependencies || {}).length > 0 || Object.keys(pkg.devDependencies || {}).length > 0;
+            if (hasDeps) {
+              commands.push(['npm', 'install', '--no-fund', '--no-audit', '--loglevel=error']);
+            }
+            if (pkg.scripts?.dev) {
+              commands.push(['npm', 'run', 'dev']);
+            } else if (pkg.scripts?.start) {
+              commands.push(['npm', 'start']);
+            } else {
+              commands.push(['node', pkg.main || (projectFiles['server.js'] ? 'server.js' : 'index.js')]);
+            }
+          } catch {
+            commands.push(['node', projectFiles['server.js'] ? 'server.js' : 'index.js']);
+          }
+        } else {
+          commands.push(['node', projectFiles['server.js'] ? 'server.js' : 'index.js']);
+        }
+      } else if (Object.keys(projectFiles).some((p) => p === 'package.json')) {
+        commands.push(['npm', 'install', '--no-fund', '--no-audit', '--loglevel=error']);
+        commands.push(['npm', 'run', 'dev']);
+      }
     }
-    
-    return shellCommands;
-  }
 
-  // Merge starter files and AI files
-  const [mergedFiles, setMergedFiles] = useState(files);
-  useEffect(() => {
-    // Merge logic: AI files override starter files, but keep all unique files
-    setMergedFiles(prev => ({ ...prev, ...files }));
-  }, [files]);
+    return commands;
+  };
 
-  const needsInstallation = (type: AppType): boolean => type !== "html";
+  const stopPreview = async () => {
+    if (processRef.current) {
+      try {
+        processRef.current.kill();
+        addLog('Stopped running server process.');
+      } catch {
+        // Ignore kill error
+      }
+      processRef.current = null;
+    }
+    setUrl(null);
+    updateStatus('idle');
+  };
 
-  const startPreview = async () => {
+  const startPreview = useCallback(async () => {
     try {
+      if (typeof window !== 'undefined' && !window.crossOriginIsolated) {
+        const msg =
+          'WebContainer requires crossOriginIsolated headers (COOP/COEP). Use Instant Preview or open directly in a modern Chromium/Firefox tab.';
+        setError(msg);
+        addLog(`Error: ${msg}`);
+        updateStatus('error');
+        return;
+      }
+
       if (processRef.current) {
         try {
-          await processRef.current.kill();
-          addLog("💀 Killed previous server process");
-        } catch (err) {
-          addLog(`⚠️ Failed to kill previous process: ${err}`);
+          processRef.current.kill();
+        } catch {
+          // Ignore
         }
         processRef.current = null;
       }
 
       setError(null);
-      setLogs([]);
-      updateStatus("booting");
-      addLog("🚀 Starting WebContainer...");
+      setUrl(null);
+      logsRef.current = [];
+      onLogsChange?.([]);
+      updateStatus('booting');
+      addLog('Starting WebContainer...');
 
       if (!webContainerRef.current) {
         if (!webContainerPromise) {
-          webContainerPromise = WebContainer.boot();
+          webContainerPromise = WebContainer.boot({ coep: 'credentialless' });
         }
         webContainerRef.current = await webContainerPromise;
 
-        webContainerRef.current.on("error", (err) => {
-          console.error("WebContainer runtime error:", err);
-          addLog(`⚠️ Container Error: ${err.message}`);
-          updateStatus("error");
+        webContainerRef.current.on('error', (err) => {
+          addLog(`Container Error: ${err.message}`);
+          updateStatus('error');
         });
 
-        addLog("✅ WebContainer booted");
+        webContainerRef.current.on('server-ready', (_port, serverUrl) => {
+          const finalUrl = serverUrl.startsWith('http') ? serverUrl : `http://${serverUrl}`;
+          setUrl(finalUrl);
+          updateStatus('running');
+          addLog(`Server ready at ${finalUrl}`);
+        });
+
+        addLog('WebContainer booted.');
       }
 
       const wc = webContainerRef.current;
-      const detected = detectAppType(mergedFiles);
+      const detected = detectAppType(files);
       setAppType(detected);
-      addLog(`🔍 Detected app type: ${detected || "unknown"}`);
+      addLog(`Detected app type: ${detected || 'unknown'}`);
 
-      if (!detected) throw new Error("Unsupported app type. Only Next.js, Vite, or HTML supported.");
+      if (!detected) {
+        throw new Error('No runnable Next.js, Vite, or HTML entry found in files.');
+      }
 
-      const tree = convertToFileTree(mergedFiles);
+      const tree = convertToFileTree(files);
       await wc.mount(tree);
-      addLog("📁 Files mounted");
+      prevFilesRef.current = files;
+      hasStartedRef.current = true;
+      addLog('Project files mounted.');
 
-      // Use propShellCommands if provided, otherwise extract from AI response
-      const commandsToExecute = propShellCommands && propShellCommands.length > 0 
-        ? propShellCommands
-        : extractShellCommands(mergedFiles);
+      const commandsToExecute = buildCommandQueue(files, detected);
+      if (commandsToExecute.length === 0) {
+        throw new Error('No start command found for this project.');
+      }
 
-      if (commandsToExecute.length === 0) throw new Error("No shell command found to run the app.");
-      addLog(`🟢 Commands to execute:`);
-      commandsToExecute.forEach(cmdArr => addLog(`$ ${cmdArr.join(' ')}`));
-      console.log('Commands to execute:', commandsToExecute);
-
-      updateStatus("installing");
-      // Run all but the last shell command (assume last is the dev server)
+      updateStatus('installing');
       for (let i = 0; i < commandsToExecute.length - 1; i++) {
         const cmd = commandsToExecute[i];
-        addLog(`🔧 Running: ${cmd.join(' ')}`);
-        
-        try {
-          // Special handling for npm install commands
-          if (cmd[0] === 'npm' && (cmd[1] === 'install' || cmd[1] === 'i')) {
-            // Add a more reliable flag for npm install
-            const npmArgs = [...cmd.slice(1)];
-            // Replace --yes with --no-fund --no-audit --loglevel=error for more reliable installs
-            const hasYesFlag = npmArgs.includes('--yes') || npmArgs.includes('-y');
-            if (hasYesFlag) {
-              npmArgs.splice(npmArgs.indexOf(hasYesFlag ? '--yes' : '-y'), 1);
-              if (!npmArgs.includes('--no-fund')) npmArgs.push('--no-fund');
-              if (!npmArgs.includes('--no-audit')) npmArgs.push('--no-audit');
-              if (!npmArgs.includes('--loglevel=error')) npmArgs.push('--loglevel=error');
-            }
-            
-            addLog(`📦 Modified npm command: npm ${npmArgs.join(' ')}`);
-            const proc = await wc.spawn('npm', npmArgs);
-            proc.output.pipeTo(new WritableStream({ write: (data) => addLog(`📦 ${data}`) }));
-            const code = await proc.exit;
-            if (code !== 0) {
-              addLog(`⚠️ npm install failed. Trying with additional flags...`);
-              // Try again with more conservative flags
-              const retryProc = await wc.spawn('npm', ['install', '--no-fund', '--no-audit', '--loglevel=error']);
-              retryProc.output.pipeTo(new WritableStream({ write: (data) => addLog(`📦 ${data}`) }));
-              const retryCode = await retryProc.exit;
-              if (retryCode !== 0) {
-                throw new Error(`npm install failed with code ${retryCode}. Try using a simpler package.json or check for compatibility issues.`);
-              }
-              addLog(`✅ npm install succeeded with fallback options`);
-            } else {
-              addLog(`✅ ${cmd.join(' ')} finished`);
-            }
-          } else {
-            // Standard command execution for non-npm-install commands
-            const proc = await wc.spawn(cmd[0], cmd.slice(1));
-            proc.output.pipeTo(new WritableStream({ write: (data) => addLog(`📦 ${data}`) }));
-            const code = await proc.exit;
-            if (code !== 0) throw new Error(`${cmd.join(' ')} failed with code ${code}`);
-            addLog(`✅ ${cmd.join(' ')} finished`);
-          }
-        } catch (cmdError) {
-          // Provide more helpful error messages for common issues
-          let errorMsg = cmdError instanceof Error ? cmdError.message : String(cmdError);
-          
-          if (cmd[0] === 'npm') {
-            errorMsg += '\n\nPossible solutions:\n';
-            errorMsg += '- Try using a simpler package.json with fewer dependencies\n';
-            errorMsg += '- Check for package version compatibility issues\n';
-            errorMsg += '- WebContainer has limited resources, consider reducing the project size\n';
-            errorMsg += '- Some npm packages may not be compatible with the WebContainer environment';
-          }
-          
-          throw new Error(errorMsg);
+        addLog(`Running: ${cmd.join(' ')}`);
+        const proc = await wc.spawn(cmd[0], cmd.slice(1));
+        proc.output.pipeTo(
+          new WritableStream({
+            write(data) {
+              addLog(data);
+            },
+          })
+        );
+        const exitCode = await proc.exit;
+        if (exitCode !== 0) {
+          throw new Error(`Command "${cmd.join(' ')}" exited with code ${exitCode}`);
         }
       }
 
-      updateStatus("running");
-      // Run the last shell command as the dev server
       const devCmd = commandsToExecute[commandsToExecute.length - 1];
-      addLog(`🚀 Starting dev server: ${devCmd.join(' ')}`);
-      processRef.current = await wc.spawn(devCmd[0], devCmd.slice(1), {
-        env: { NODE_ENV: "development" },
+      addLog(`Starting dev server: ${devCmd.join(' ')}`);
+      const devProc = await wc.spawn(devCmd[0], devCmd.slice(1), {
+        env: { NODE_ENV: 'development' },
       });
-      processRef.current.output.pipeTo(
-        new WritableStream({ write: (data) => addLog(`📄 ${data}`) })
+      processRef.current = devProc;
+      devProc.output.pipeTo(
+        new WritableStream({
+          write(data) {
+            addLog(data);
+          },
+        })
       );
-      wc.on("server-ready", (port, serverUrl) => {
-        const finalUrl = serverUrl.startsWith("http") ? serverUrl : `http://${serverUrl}`;
-        setUrl(finalUrl);
-        addLog(`✅ Server ready on ${finalUrl}`);
-      });
-      await processRef.current.exit;
-
-    } catch (err: any) {
-      const msg = err instanceof Error ? `${err.message}\n${err.stack}` : String(err);
+      updateStatus('running');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
-      addLog(`❌ Error: ${msg}`);
-      updateStatus("error");
+      addLog(`Error: ${msg}`);
+      updateStatus('error');
     }
-  };
+  }, [files, propShellCommands, addLog, onLogsChange, updateStatus]);
 
-  // Track if files have been mounted initially
-  const [initialMountDone, setInitialMountDone] = useState(false);
-  // Track previous files to detect changes
-  const prevFilesRef = useRef(mergedFiles);
+  const updateMountedFiles = useCallback(async () => {
+    if (!webContainerRef.current || !hasStartedRef.current || status === 'idle' || status === 'error') return;
 
-  // Handle file updates without restarting the container
-  const updateMountedFiles = async () => {
-    if (!webContainerRef.current || status === "idle" || status === "error") return;
-    
+    const prevFiles = prevFilesRef.current;
+    const changedEntries: Array<[string, string]> = [];
+    let dependencyChanged = false;
+
+    for (const [path, file] of Object.entries(files)) {
+      if (path.includes('node_modules/') || path.endsWith('/.folder') || path.startsWith('__')) continue;
+      if (!prevFiles[path] || prevFiles[path].content !== file.content) {
+        changedEntries.push([path, file.content]);
+        if (path === 'package.json') {
+          try {
+            const prevPkg = prevFiles[path] ? JSON.parse(prevFiles[path].content) : {};
+            const currPkg = JSON.parse(file.content);
+            const prevDeps = JSON.stringify({ ...prevPkg.dependencies, ...prevPkg.devDependencies });
+            const currDeps = JSON.stringify({ ...currPkg.dependencies, ...currPkg.devDependencies });
+            if (prevDeps !== currDeps) dependencyChanged = true;
+          } catch {
+            // Ignore invalid intermediate JSON while typing
+          }
+        }
+      }
+    }
+
+    if (changedEntries.length === 0) return;
+
     setIsUpdatingFiles(true);
-    
     try {
-      // Find changed or new files
-      const currentFiles = mergedFiles;
-      const prevFiles = prevFilesRef.current;
-      const changedFiles = {};
-      let dependencyChanged = false;
-      
-      // Identify changed or new files
-      Object.entries(currentFiles).forEach(([path, { content }]) => {
-        if (!prevFiles[path] || prevFiles[path].content !== content) {
-          (changedFiles as Record<string, string>)[path] = content;
-          
-          // Check if package.json was modified
-          if (path.endsWith('package.json')) {
-            try {
-              const prevPkg = prevFiles[path] ? JSON.parse(prevFiles[path].content) : {};
-              const currentPkg = JSON.parse(content as string);
-              
-              // Compare dependencies and devDependencies
-              const prevDeps = { ...prevPkg.dependencies, ...prevPkg.devDependencies };
-              const currentDeps = { ...currentPkg.dependencies, ...currentPkg.devDependencies };
-              
-              // Check if dependencies were added, removed, or versions changed
-              const allDepKeys = new Set([...Object.keys(prevDeps), ...Object.keys(currentDeps)]);
-              
-              for (const key of allDepKeys) {
-                if (prevDeps[key] !== currentDeps[key]) {
-                  dependencyChanged = true;
-                  addLog(`📦 Dependency change detected: ${key}`);
-                  break;
-                }
-              }
-            } catch (err:any) {
-              addLog(`⚠️ Error parsing package.json: ${err.message}`);
-            }
-          }
+      const wc = webContainerRef.current;
+      for (const [path, content] of changedEntries) {
+        const dirPath = path.split('/').slice(0, -1).join('/');
+        if (dirPath) {
+          await wc.fs.mkdir(dirPath, { recursive: true });
         }
-      });
-      
-      if (Object.keys(changedFiles).length === 0) return;
-      
-      addLog(`🔄 Updating ${Object.keys(changedFiles).length} changed files...`);
-      
-      // Update files in the container
-      for (const [path, content] of Object.entries(changedFiles)) {
-        try {
-          // Skip binary files
-          if (typeof content === 'string' && content.startsWith('// Binary file:')) {
-            addLog(`⏩ Skipping binary file update: ${path}`);
-            continue;
-          }
-          
-          // Create directory structure if needed
-          const dirPath = path.split('/').slice(0, -1).join('/');
-          if (dirPath) {
-            await webContainerRef.current.fs.mkdir(dirPath, { recursive: true });
-          }
-          
-          // Write the file
-          await webContainerRef.current.fs.writeFile(path, content as string);
-          addLog(`✅ Updated file: ${path}`);
-        } catch (err:any) {
-          addLog(`❌ Failed to update file ${path}: ${err.message}`);
-        }
+        await wc.fs.writeFile(path, content);
       }
-      
-      // Store current files as previous for next comparison
-      prevFilesRef.current = currentFiles;
-      
-      // If dependencies changed, restart the preview
+      prevFilesRef.current = files;
+      addLog(`Synced ${changedEntries.length} file(s) to WebContainer.`);
+
       if (dependencyChanged) {
-        addLog(`🔄 Dependencies changed. Restarting preview...`);
-        startPreview();
-      } else if (url) {
-        // If the server is already running and no dependency changes, we don't need to restart it
-        addLog(`🔄 Files updated. Refresh the preview if needed.`);
+        addLog('Dependencies changed — restarting WebContainer...');
+        await startPreview();
       }
-    } catch (err:any) {
-      addLog(`❌ Error updating files: ${err.message}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      addLog(`Failed syncing files: ${msg}`);
     } finally {
       setIsUpdatingFiles(false);
     }
-  };
+  }, [files, status, addLog, startPreview]);
 
   useEffect(() => {
-    // Initial mount and boot
-    if (Object.keys(mergedFiles).length > 0 && status === "idle" && !initialMountDone) {
-      startPreview();
-      setInitialMountDone(true);
-    } 
-    // Update files without restarting if already mounted
-    else if (initialMountDone && webContainerRef.current) {
-      updateMountedFiles();
+    if (hasStartedRef.current && status === 'running') {
+      const timer = setTimeout(() => {
+        updateMountedFiles();
+      }, 400);
+      return () => clearTimeout(timer);
     }
-    
-    return () => {
-      // Only kill the process on component unmount, not on file changes
-      if (processRef.current && !initialMountDone) {
-        processRef.current.kill();
-        processRef.current = null;
-      }
-    };
-  }, [mergedFiles, propShellCommands, status, initialMountDone]);
+  }, [files, status, updateMountedFiles]);
 
   return (
-    <div className={`h-full flex flex-col bg-background/20 ${isFullscreen ? "fixed inset-0 z-50 bg-black" : ""}`}>
-      <div className="h-10 border-b border-border/50 flex items-center justify-between px-3 bg-background/30">
+    <div
+      className={
+        isFullscreen ? 'fixed inset-0 z-50 bg-background flex flex-col' : 'h-full flex flex-col bg-background/20'
+      }
+    >
+      <div className="h-9 border-b border-border/50 flex items-center justify-between px-3 bg-background/40 shrink-0">
         <div className="flex items-center gap-2">
-          <Badge variant="outline" className={`text-white border-0 text-xs`}>{status}</Badge>
-          {appType && <Badge variant="secondary" className="text-xs">{appType.toUpperCase()}</Badge>}
-          <span className="text-sm font-medium">Live Preview</span>
+          <Badge variant="outline" className="text-[11px] capitalize">
+            {status}
+          </Badge>
+          {appType && (
+            <Badge variant="secondary" className="text-[11px]">
+              {appType.toUpperCase()}
+            </Badge>
+          )}
+          <span className="text-xs font-medium">WebContainer Runtime</span>
         </div>
-        <div className="flex items-center gap-2">
-          <Button variant="ghost" size="sm" onClick={() => setIsFullscreen((prev) => !prev)}>
-            <Maximize2 className="w-4 h-4" />
-          </Button>
-          <Button 
-            variant="ghost" 
-            size="sm" 
-            onClick={() => initialMountDone ? updateMountedFiles() : startPreview()}
-            title={initialMountDone ? "Update files without restarting" : "Start preview"}
-            disabled={isUpdatingFiles}
+        <div className="flex items-center gap-1">
+          {status === 'running' || status === 'booting' || status === 'installing' ? (
+            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs gap-1" onClick={stopPreview}>
+              <Square className="w-3 h-3" />
+              Stop
+            </Button>
+          ) : (
+            <Button
+              variant="default"
+              size="sm"
+              className="h-7 px-2.5 text-xs gap-1"
+              onClick={startPreview}
+              disabled={Object.keys(files).length === 0}
+            >
+              <Play className="w-3 h-3" />
+              Run
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 w-7 p-0"
+            onClick={startPreview}
+            title="Restart WebContainer"
+            disabled={isUpdatingFiles || Object.keys(files).length === 0}
           >
-            <RefreshCw className={`w-4 h-4 ${isUpdatingFiles ? 'animate-spin' : ''}`} />
-            <span className="sr-only">{initialMountDone ? "Update Files" : "Start Preview"}</span>
+            <RefreshCw className={`w-3.5 h-3.5 ${isUpdatingFiles ? 'animate-spin' : ''}`} />
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 w-7 p-0"
+            onClick={() => setIsFullscreen((prev) => !prev)}
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
           </Button>
         </div>
       </div>
+
       {error && (
         <Alert variant="destructive" className="m-2">
           <AlertCircle className="h-4 w-4" />
-          <AlertDescription className="text-xs">{error}</AlertDescription>
+          <AlertDescription className="text-xs flex items-center justify-between gap-2">
+            <span>{error}</span>
+            {onSwitchToInstant && (
+              <Button size="sm" variant="outline" className="h-7 text-xs shrink-0" onClick={onSwitchToInstant}>
+                Use Instant Preview
+              </Button>
+            )}
+          </AlertDescription>
         </Alert>
       )}
-      <div className="flex-1 flex">
-        <div className={`w-full bg-white`}>
-          {url ? (
-            <iframe
-              src={url}
-              className="w-full h-full border-0"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
-            />
-          ) : (
-            <div className="h-full flex items-center justify-center text-muted-foreground">
-              <div className="text-center">
-                {status === "booting" && <Loader2 className="h-6 w-6 mx-auto mb-2 animate-spin" />}
-                {status === "installing" && <Loader2 className="h-6 w-6 mx-auto mb-2 animate-spin" />}
-                {status === "error" && <AlertCircle className="h-6 w-6 mx-auto mb-2 text-red-500" />}
-                {status === "idle" && <Play className="h-6 w-6 mx-auto mb-2 opacity-50" />}
-                <p className="text-sm">
-                  {status === "idle" ? "Click play to start" : `${status}...`}
-                </p>
-              </div>
+
+      <div className="flex-1 bg-white overflow-hidden">
+        {url ? (
+          <iframe
+            src={url}
+            className="w-full h-full border-0"
+            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+            title="WebContainer Preview"
+          />
+        ) : (
+          <div className="h-full flex items-center justify-center bg-background text-muted-foreground p-6">
+            <div className="text-center space-y-3 max-w-sm">
+              {(status === 'booting' || status === 'installing') && (
+                <Loader2 className="h-7 w-7 mx-auto animate-spin text-primary" />
+              )}
+              {status === 'error' && <AlertCircle className="h-7 w-7 mx-auto text-destructive" />}
+              {status === 'idle' && <Play className="h-7 w-7 mx-auto opacity-60" />}
+              <p className="text-sm font-medium text-foreground">
+                {status === 'idle'
+                  ? 'WebContainer Ready'
+                  : status === 'booting'
+                  ? 'Booting Node.js WebContainer...'
+                  : status === 'installing'
+                  ? 'Installing npm dependencies...'
+                  : status === 'running'
+                  ? 'Waiting for dev server...'
+                  : 'WebContainer encountered an error'}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {status === 'idle'
+                  ? 'Click Run to boot an in-browser Node.js environment and execute npm install + Vite.'
+                  : 'Check the Terminal panel below for live logs.'}
+              </p>
+              {status === 'idle' && (
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  <Button size="sm" onClick={startPreview} disabled={Object.keys(files).length === 0}>
+                    <Play className="w-3.5 h-3.5 mr-1.5" />
+                    Run Container
+                  </Button>
+                  {onSwitchToInstant && (
+                    <Button size="sm" variant="outline" onClick={onSwitchToInstant}>
+                      Use Instant Preview
+                    </Button>
+                  )}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

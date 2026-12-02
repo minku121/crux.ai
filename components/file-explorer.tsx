@@ -539,7 +539,16 @@ export function FileExplorer({
           </DropdownMenu>
         </div>
       </div>
-      <div className="flex-1 overflow-auto p-1">{renderTree(fileTree)}</div>
+      <div className="flex-1 overflow-auto p-1">
+        {Object.keys(files).length === 0 && !creationType ? (
+          <div className="p-4 text-center text-xs text-muted-foreground space-y-1">
+            <p className="font-medium text-foreground/80">Blank Workspace</p>
+            <p>Generate code with the AI Assistant or click + above to create a file.</p>
+          </div>
+        ) : (
+          renderTree(fileTree)
+        )}
+      </div>
 
       {/* Folder Delete Confirmation Dialog */}
       <AlertDialog open={!!deletingFolder} onOpenChange={() => setDeletingFolder(null)}>

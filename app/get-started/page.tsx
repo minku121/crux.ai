@@ -688,26 +688,10 @@ export default function GetStartedPage() {
             transition={{ delay: 0.3 }}
           >
             <ThemeToggle />
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <motion.div whileHover={{ scale: 1.05 }} whileTap={{ scale: 0.95 }}>
-                  <Button variant="ghost" size="sm" className="flex items-center gap-2">
-                    <User className="h-4 w-4" />
-                    <span className="hidden sm:inline">John Doe</span>
-                  </Button>
-                </motion.div>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem>
-                  <User className="mr-2 h-4 w-4" />
-                  Profile
-                </DropdownMenuItem>
-                <DropdownMenuItem>
-                  <LogOut className="mr-2 h-4 w-4" />
-                  Sign Out
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <Button size="sm" onClick={() => router.push("/ide")}>
+              Open IDE
+              <ArrowRight className="ml-1.5 h-4 w-4" />
+            </Button>
           </motion.div>
         </div>
       </motion.header>
@@ -779,7 +763,7 @@ export default function GetStartedPage() {
                     <input
                       type="file"
                       multiple
-                      webkitdirectory=""
+                      {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
                       onChange={handleFileUpload}
                       className="hidden"
                       id="folder-upload"
