@@ -7,7 +7,6 @@ import {
   Send,
   FileDown,
   KeyRound,
-  TerminalSquare,
   Check,
   AlertCircle,
   Settings2,
@@ -21,6 +20,8 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { cn } from '@/lib/utils';
 import {
   parseBoltArtifactResponse,
+  isImageFile,
+  toImageDataUrl,
   ProjectFiles,
   TechStack,
   ConcreteStack,
@@ -47,7 +48,9 @@ interface Message {
   content: string;
   rawContent?: string;
   images?: ImageAttachment[];
+  hostedImageUrls?: Array<{ name: string; url: string }>;
   generatedPaths?: string[];
+  generatedImagePreviews?: Array<{ path: string; url: string; hostedUrl?: string }>;
   shellCommands?: string[];
   stack?: ConcreteStack;
   decisions?: DecisionItem[];
@@ -239,6 +242,7 @@ interface AIChatProps {
   selectedStack: TechStack;
   onStackChange: (stack: TechStack) => void;
   onGenerateFiles: (files: ProjectFiles, shellCommands?: string[], detectedStack?: ConcreteStack) => void;
+  onSelectFile?: (path: string) => void;
 }
 
 const QUICK_PROMPTS_BY_STACK: Record<TechStack, string[]> = {
@@ -287,9 +291,10 @@ const MODEL_OPTIONS = [
 ];
 
 const API_KEY_STORAGE = 'crux_gemini_api_key';
+const IMGBB_KEY_STORAGE = 'crux_imgbb_api_key';
 const MODEL_STORAGE = 'crux_gemini_model';
 
-export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }: AIChatProps) {
+export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, onSelectFile }: AIChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
@@ -300,6 +305,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
   const [streamElapsedMs, setStreamElapsedMs] = useState(0);
   const [appliedMessageIds, setAppliedMessageIds] = useState<Set<string>>(new Set());
   const [apiKey, setApiKey] = useState('');
+  const [imgbbKey, setImgbbKey] = useState('');
   const [model, setModel] = useState('gemini-3.5-flash-lite');
   const [showSettings, setShowSettings] = useState(false);
   const [needsKeyHint, setNeedsKeyHint] = useState(false);
@@ -311,8 +317,10 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
   useEffect(() => {
     try {
       const savedKey = localStorage.getItem(API_KEY_STORAGE) || '';
+      const savedImgbb = localStorage.getItem(IMGBB_KEY_STORAGE) || '';
       const savedModel = localStorage.getItem(MODEL_STORAGE) || 'gemini-3.5-flash-lite';
       if (savedKey) setApiKey(savedKey);
+      if (savedImgbb) setImgbbKey(savedImgbb);
       const validIds = new Set(MODEL_OPTIONS.map((m) => m.id));
       setModel(validIds.has(savedModel) ? savedModel : 'gemini-3.5-flash-lite');
     } catch {
@@ -353,6 +361,19 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
     }
   };
 
+  const saveImgbbKey = (val: string) => {
+    setImgbbKey(val);
+    try {
+      if (val.trim()) {
+        localStorage.setItem(IMGBB_KEY_STORAGE, val.trim());
+      } else {
+        localStorage.removeItem(IMGBB_KEY_STORAGE);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
   const saveModel = (val: string) => {
     setModel(val);
     try {
@@ -385,8 +406,9 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
     const imagesToSend = imagesOverride ?? attachedImages;
     if ((!trimmed && imagesToSend.length === 0) || loading) return;
 
+    const userMessageId = Date.now().toString();
     const userMessage: Message = {
-      id: Date.now().toString(),
+      id: userMessageId,
       role: 'user',
       content: trimmed || `Build from reference image${imagesToSend.length > 1 ? 's' : ''}`,
       images: imagesToSend.length > 0 ? imagesToSend : undefined,
@@ -422,13 +444,20 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
             .map((m) => ({
               role: m.role,
               content:
-                m.rawContent ||
+                (m.rawContent
+                  ? m.rawContent.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[generated-image-data]')
+                  : null) ||
                 (m.images?.length
-                  ? `${m.content}\n[${m.images.length} reference image(s) attached]`
+                  ? `${m.content}\n[${m.images.length} reference image(s) attached${
+                      m.hostedImageUrls?.length
+                        ? ': ' + m.hostedImageUrls.map((u) => `${u.name}=${u.url}`).join(', ')
+                        : ''
+                    }]`
                   : m.content),
             })),
           currentFiles: files,
           apiKey: apiKey.trim() || undefined,
+          imgbbApiKey: imgbbKey.trim() || undefined,
           model,
           stream: true,
         }),
@@ -450,6 +479,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
       let buffer = '';
       let rawContent = '';
       let modelUsed: string | undefined;
+      let generatedImageLinks: Array<{ path: string; url: string }> = [];
 
       const handleEvent = (line: string) => {
         const trimmedLine = line.trim();
@@ -457,7 +487,13 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
         const evt = JSON.parse(trimmedLine) as
           | { type: 'decision'; id: string; label: string; detail?: string }
           | { type: 'progress'; chars: number }
-          | { type: 'done'; text: string; model: string }
+          | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
+          | {
+              type: 'done';
+              text: string;
+              model: string;
+              generatedImageLinks?: Array<{ path: string; url: string }>;
+            }
           | { type: 'error'; error: string; code?: string };
 
         if (evt.type === 'decision') {
@@ -466,9 +502,14 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
           setStreamDecisions([...collectedDecisions]);
         } else if (evt.type === 'progress') {
           setStreamChars(evt.chars);
+        } else if (evt.type === 'uploaded_images') {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === userMessageId ? { ...m, hostedImageUrls: evt.images } : m))
+          );
         } else if (evt.type === 'done') {
           rawContent = evt.text || '';
           modelUsed = evt.model;
+          generatedImageLinks = evt.generatedImageLinks || [];
         } else if (evt.type === 'error') {
           if (evt.code === 'MISSING_API_KEY' || evt.code === 'INVALID_API_KEY') {
             setNeedsKeyHint(true);
@@ -495,6 +536,14 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
 
       const parsed = parseBoltArtifactResponse(rawContent);
       const generatedPaths = Object.keys(parsed.files);
+      const hostedMap = new Map(generatedImageLinks.map((l) => [l.path, l.url]));
+      const generatedImagePreviews = generatedPaths
+        .filter((p) => isImageFile(p))
+        .map((p) => ({
+          path: p,
+          url: toImageDataUrl(p, parsed.files[p].content),
+          hostedUrl: hostedMap.get(p),
+        }));
 
       let displayContent = parsed.summaryText;
       if (!displayContent) {
@@ -511,6 +560,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
         content: displayContent,
         rawContent,
         generatedPaths,
+        generatedImagePreviews: generatedImagePreviews.length > 0 ? generatedImagePreviews : undefined,
         shellCommands: parsed.shellCommands,
         stack: parsed.stack,
         decisions: collectedDecisions,
@@ -559,18 +609,28 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
   const quickPrompts = QUICK_PROMPTS_BY_STACK[selectedStack] || QUICK_PROMPTS_BY_STACK.auto;
 
   return (
-    <div className="flex flex-col h-full bg-background/60">
-      <div className="px-3 py-2.5 border-b border-border/50 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <TerminalSquare className="h-4 w-4 text-muted-foreground" />
-          <h3 className="text-xs font-semibold tracking-tight uppercase text-foreground/90">Assistant</h3>
-        </div>
+    <div className="flex flex-col h-full bg-background">
+      <div className="h-9 px-3 border-b border-border/50 flex items-center justify-between gap-2 shrink-0">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Assistant</span>
         <div className="flex items-center gap-1">
+          <select
+            value={selectedStack}
+            onChange={(e) => onStackChange(e.target.value as TechStack)}
+            title="Target stack"
+            aria-label="Target stack"
+            className="h-6 rounded border border-border/50 bg-transparent px-1.5 text-[11px] font-mono text-muted-foreground hover:text-foreground focus:outline-none"
+          >
+            {STACK_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.short}
+              </option>
+            ))}
+          </select>
           {messages.length > 0 && (
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 w-7 p-0"
+              className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
               title="Clear conversation"
               onClick={() => {
                 setMessages([]);
@@ -583,38 +643,13 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
           <Button
             variant={showSettings || needsKeyHint ? 'secondary' : 'ghost'}
             size="sm"
-            className="h-7 px-2 text-xs gap-1"
+            className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
             onClick={() => setShowSettings((prev) => !prev)}
             title="AI Model & API Key Settings"
+            aria-label="AI Model & API Key Settings"
           >
             <Settings2 className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Settings</span>
           </Button>
-        </div>
-      </div>
-
-      {/* Stack selector bar */}
-      <div className="px-3 py-2 border-b border-border/50 bg-muted/20 space-y-1.5">
-        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-          <span className="font-mono uppercase tracking-wider text-[10px]">Target stack</span>
-          <span className="text-[10px] font-mono">{STACK_LABELS[selectedStack]}</span>
-        </div>
-        <div className="flex flex-wrap gap-1">
-          {STACK_OPTIONS.map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => onStackChange(opt.id)}
-              className={cn(
-                'px-2 py-1 rounded text-[11px] font-medium transition-colors border',
-                selectedStack === opt.id
-                  ? 'bg-primary text-primary-foreground border-primary'
-                  : 'bg-background/70 text-muted-foreground border-border/60 hover:text-foreground hover:bg-accent'
-              )}
-            >
-              {opt.short}
-            </button>
-          ))}
         </div>
       </div>
 
@@ -639,6 +674,16 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
             )}
           </div>
           <div className="space-y-1">
+            <label className="font-medium text-foreground">ImgBB API Key {imgbbKey ? '(Saved locally)' : '(Optional if set in .env)'}</label>
+            <Input
+              type="password"
+              value={imgbbKey}
+              onChange={(e) => saveImgbbKey(e.target.value)}
+              placeholder="Optional ImgBB key..."
+              className="h-8 text-xs"
+            />
+          </div>
+          <div className="space-y-1">
             <label className="font-medium text-foreground">Model</label>
             <select
               value={model}
@@ -658,32 +703,22 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
       <ScrollArea className="flex-1 p-3" ref={scrollAreaRef}>
         <div className="space-y-3">
           {messages.length === 0 ? (
-            <div className="py-3 space-y-4">
-              <div className="space-y-1 px-0.5">
-                <p className="text-xs font-medium text-foreground">Prompt the workspace</p>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  {selectedStack === 'auto'
-                    ? 'Generates files and shell commands automatically for HTML/JS, React, Next.js, or Node.js.'
-                    : `Target mode: ${STACK_LABELS[selectedStack]}.`}
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <p className="text-[10px] font-mono text-muted-foreground uppercase tracking-wider px-0.5">
-                  Examples
-                </p>
-                <div className="border border-border/60 rounded-lg divide-y divide-border/50 overflow-hidden bg-background/40">
-                  {quickPrompts.map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => sendPrompt(q)}
-                      disabled={loading}
-                      className="w-full text-left text-xs px-3 py-2 hover:bg-muted/50 transition-colors disabled:opacity-50"
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
+            <div className="py-2 space-y-2">
+              <p className="text-[10px] font-mono text-muted-foreground uppercase tracking-wider px-1">
+                Try
+              </p>
+              <div className="divide-y divide-border/40">
+                {quickPrompts.slice(0, 3).map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => sendPrompt(q)}
+                    disabled={loading}
+                    className="w-full text-left text-xs px-1 py-2 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-50"
+                  >
+                    {q}
+                  </button>
+                ))}
               </div>
             </div>
           ) : (
@@ -730,15 +765,32 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
                   )}
 
                   {message.images && message.images.length > 0 && (
-                    <div className="mb-2 flex flex-wrap gap-1.5">
-                      {message.images.map((img) => (
-                        <img
-                          key={img.id}
-                          src={img.previewUrl}
-                          alt={img.name}
-                          className="h-16 w-16 rounded-md object-cover border border-white/20"
-                        />
-                      ))}
+                    <div className="mb-2 space-y-1.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        {message.images.map((img) => (
+                          <img
+                            key={img.id}
+                            src={img.previewUrl}
+                            alt={img.name}
+                            className="h-16 w-16 rounded-md object-cover border border-white/20"
+                          />
+                        ))}
+                      </div>
+                      {message.hostedImageUrls && message.hostedImageUrls.length > 0 && (
+                        <div className="flex flex-col gap-0.5">
+                          {message.hostedImageUrls.map((h) => (
+                            <a
+                              key={h.url}
+                              href={h.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[10px] font-mono underline underline-offset-2 opacity-90 truncate hover:opacity-100"
+                            >
+                              {h.url}
+                            </a>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -746,15 +798,55 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
                     {message.content}
                   </div>
 
+                  {message.generatedImagePreviews && message.generatedImagePreviews.length > 0 && (
+                    <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                      {message.generatedImagePreviews.map((img) => (
+                        <div
+                          key={img.path}
+                          className="rounded-md border border-border/60 bg-background/70 overflow-hidden"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onSelectFile?.(img.path)}
+                            title={`Open ${img.path} in IDE`}
+                            className="group w-full text-left hover:opacity-95 transition-opacity"
+                          >
+                            <img
+                              src={img.url}
+                              alt={img.path}
+                              className="w-full h-24 object-cover bg-muted/30"
+                            />
+                            <div className="px-1.5 py-1 text-[10px] font-mono text-muted-foreground truncate group-hover:text-foreground">
+                              {img.path}
+                            </div>
+                          </button>
+                          {img.hostedUrl && (
+                            <a
+                              href={img.hostedUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="block px-1.5 pb-1 text-[10px] font-mono text-primary truncate hover:underline"
+                              title={img.hostedUrl}
+                            >
+                              {img.hostedUrl}
+                            </a>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {filePaths.length > 0 && (
                     <div className="mt-2.5 pt-2 border-t border-border/50 flex flex-wrap gap-1">
                       {filePaths.map((p) => (
-                        <code
+                        <button
                           key={p}
-                          className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-background/80 border border-border/50 text-muted-foreground"
+                          type="button"
+                          onClick={() => onSelectFile?.(p)}
+                          className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-background/80 border border-border/50 text-muted-foreground hover:text-foreground hover:border-border transition-colors"
                         >
                           {p}
-                        </code>
+                        </button>
                       ))}
                     </div>
                   )}
@@ -815,7 +907,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
           }
         }}
         className={cn(
-          'p-3 border-t bg-background/80 space-y-2 transition-colors',
+          'p-2.5 border-t border-border/50 bg-background space-y-2 transition-colors',
           isDraggingImage && 'bg-primary/5 border-primary/50'
         )}
       >
@@ -826,7 +918,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
                 <img
                   src={img.previewUrl}
                   alt={img.name}
-                  className="h-12 w-12 rounded-md object-cover border border-border/70"
+                  className="h-11 w-11 rounded-md object-cover border border-border/60"
                 />
                 <button
                   type="button"
@@ -855,7 +947,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
           }}
         />
 
-        <div className="flex gap-1.5">
+        <div className="flex items-center gap-1 rounded-lg border border-border/60 bg-muted/20 px-1.5 py-1">
           <Button
             type="button"
             variant="ghost"
@@ -864,9 +956,9 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
             onClick={() => fileInputRef.current?.click()}
             title="Attach reference image (or paste/drop)"
             aria-label="Attach reference image"
-            className="shrink-0"
+            className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
           >
-            <ImagePlus className="h-4 w-4" />
+            <ImagePlus className="h-3.5 w-3.5" />
           </Button>
           <Input
             ref={inputRef}
@@ -889,22 +981,20 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles }:
             }}
             placeholder={
               attachedImages.length > 0
-                ? 'Optional instructions for image(s)...'
-                : selectedStack === 'auto'
-                  ? 'Prompt or paste/attach image...'
-                  : `Build with ${STACK_LABELS[selectedStack]} or attach image...`
+                ? 'Instructions for image(s)...'
+                : 'Message or attach image...'
             }
             disabled={loading}
-            className="flex-1 text-xs"
+            className="h-7 flex-1 border-0 bg-transparent px-1 text-xs shadow-none focus-visible:ring-0"
           />
           <Button
             type="submit"
             size="icon"
             disabled={loading || (!input.trim() && attachedImages.length === 0)}
             aria-label="Send message"
-            className="shrink-0"
+            className="h-7 w-7 shrink-0"
           >
-            <Send className="h-4 w-4" />
+            <Send className="h-3.5 w-3.5" />
           </Button>
         </div>
       </form>

@@ -1,5 +1,10 @@
 import { WebContainer, WebContainerProcess } from '@webcontainer/api';
-import { ProjectFiles } from '@/lib/parse-artifact';
+import {
+  ProjectFiles,
+  extractBase64FromDataUrl,
+  isDataUrl,
+  isRasterImageFile,
+} from '@/lib/parse-artifact';
 
 export type PreviewStatus = 'idle' | 'booting' | 'installing' | 'running' | 'error';
 export type AppType = 'next' | 'vite' | 'node' | 'html' | null;
@@ -172,6 +177,37 @@ export function getCachedWebContainer(): WebContainer | null {
   return getStore().instance;
 }
 
+function base64ToUint8Array(base64: string): Uint8Array {
+  const cleaned = base64.replace(/\s+/g, '');
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function toWebContainerFileContents(path: string, content: string): string | Uint8Array {
+  if (isDataUrl(content)) {
+    const b64 = extractBase64FromDataUrl(content);
+    if (b64) {
+      try {
+        return base64ToUint8Array(b64);
+      } catch {
+        return content;
+      }
+    }
+  }
+  if (isRasterImageFile(path) && /^[A-Za-z0-9+/=\s]+$/.test(content.trim()) && content.trim().length > 24) {
+    try {
+      return base64ToUint8Array(content.trim());
+    } catch {
+      return content;
+    }
+  }
+  return content;
+}
+
 export function convertFilesToTree(filesObj: ProjectFiles): Record<string, any> {
   const tree: Record<string, any> = {};
 
@@ -185,7 +221,7 @@ export function convertFilesToTree(filesObj: ProjectFiles): Record<string, any> 
       const part = parts[i];
       const isFile = i === parts.length - 1;
       if (isFile) {
-        current[part] = { file: { contents: content } };
+        current[part] = { file: { contents: toWebContainerFileContents(path, content) } };
       } else {
         current[part] = current[part] || { directory: {} };
         current = current[part].directory;
@@ -247,7 +283,7 @@ export async function reconcileFilesToWebContainer(
       if (dirPath) {
         await wc.fs.mkdir(dirPath, { recursive: true });
       }
-      await wc.fs.writeFile(path, file.content);
+      await wc.fs.writeFile(path, toWebContainerFileContents(path, file.content));
       changedPaths.push(path);
     }
   }

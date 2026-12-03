@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type ReactNode } from 'react';
 import type { WebContainer } from '@webcontainer/api';
 import {
   RefreshCw,
@@ -13,7 +13,6 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { ProjectFiles } from '@/lib/parse-artifact';
 import {
@@ -36,6 +35,7 @@ interface WebContainerPreviewProps {
   isActive?: boolean;
   shellCommands?: string[];
   shellBatchId?: number;
+  headerLeft?: ReactNode;
   onFileChange?: (path: string, content: string) => void;
   onStatusChange?: (status: PreviewStatus) => void;
   onLogsChange?: (logs: string[]) => void;
@@ -50,6 +50,7 @@ export function WebContainerPreview({
   isActive = false,
   shellCommands = [],
   shellBatchId = 0,
+  headerLeft,
   onFileChange,
   onStatusChange,
   onLogsChange,
@@ -95,17 +96,12 @@ export function WebContainerPreview({
         isFullscreen ? 'fixed inset-0 z-50 bg-background flex flex-col' : 'h-full flex flex-col bg-background/20'
       }
     >
-      <div className="h-9 border-b border-border/50 flex items-center justify-between px-3 bg-background/40 shrink-0">
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-[11px] capitalize">
+      <div className="h-8 border-b border-border/50 flex items-center justify-between px-2.5 bg-background shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          {headerLeft}
+          <span className="text-[10px] font-mono text-muted-foreground capitalize">
             {webContainerLoading ? 'booting' : effectiveStatus}
-          </Badge>
-          {runtime.appType && (
-            <Badge variant="secondary" className="text-[11px]">
-              {runtime.appType.toUpperCase()}
-            </Badge>
-          )}
-          <span className="text-xs font-medium">WebContainer Runtime</span>
+          </span>
         </div>
         <div className="flex items-center gap-1">
           {effectiveStatus === 'running' || effectiveStatus === 'booting' || effectiveStatus === 'installing' ? (

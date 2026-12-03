@@ -4,24 +4,19 @@ import { useState, useEffect } from 'react';
 import type { WebContainer } from '@webcontainer/api';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { MonacoEditor } from '@/components/monaco-editor';
+import { ImageViewer } from '@/components/image-viewer';
 import { Preview } from '@/components/preview';
 import { WebContainerPreview, PreviewStatus } from '@/components/webcontainer-preview';
 import { setExternalServerUrl } from '@/lib/webcontainer';
 import { Terminal } from '@/components/terminal';
 import {
-  Code,
   TerminalIcon,
   Maximize2,
   Minimize2,
-  Zap,
-  Columns2,
-  Box,
-  ChevronDown,
-  ChevronUp,
   Play,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { ProjectFiles, ConcreteStack } from '@/lib/parse-artifact';
+import { ProjectFiles, ConcreteStack, isImageFile } from '@/lib/parse-artifact';
 
 interface CodeEditorProps {
   files: ProjectFiles;
@@ -56,6 +51,11 @@ export function CodeEditor({
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus>('idle');
   const [webContainerLogs, setWebContainerLogs] = useState<string[]>([]);
   const [manualRunBatchId, setManualRunBatchId] = useState(0);
+  const [svgShowSource, setSvgShowSource] = useState(false);
+
+  useEffect(() => {
+    setSvgShowSource(false);
+  }, [activeFile]);
 
   useEffect(() => {
     if (activeStack === 'node') {
@@ -97,11 +97,21 @@ export function CodeEditor({
           </div>
         </div>
       ) : activeFile && files[activeFile] ? (
-        <MonacoEditor
-          value={files[activeFile].content}
-          language={files[activeFile].language}
-          onChange={(value) => onFileChange(activeFile, value)}
-        />
+        isImageFile(activeFile) && (!activeFile.toLowerCase().endsWith('.svg') || !svgShowSource) ? (
+          <ImageViewer
+            filePath={activeFile}
+            content={files[activeFile].content}
+            onEditSvgSource={
+              activeFile.toLowerCase().endsWith('.svg') ? () => setSvgShowSource(true) : undefined
+            }
+          />
+        ) : (
+          <MonacoEditor
+            value={files[activeFile].content}
+            language={files[activeFile].language}
+            onChange={(value) => onFileChange(activeFile, value)}
+          />
+        )
       ) : (
         <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
           Select a file from the Explorer to edit
@@ -110,39 +120,44 @@ export function CodeEditor({
     </div>
   );
 
+  const previewEngineToggle = (
+    <div className="flex items-center gap-0.5 rounded-md bg-muted/40 p-0.5">
+      <button
+        type="button"
+        onClick={() => setPreviewEngine('instant')}
+        title="Instant Browser Preview"
+        className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
+          previewEngine === 'instant'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground'
+        }`}
+      >
+        Instant
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          setPreviewEngine('webcontainer');
+          setShowTerminal(true);
+        }}
+        title="Node.js WebContainer"
+        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] transition-colors ${
+          previewEngine === 'webcontainer'
+            ? 'bg-background text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground'
+        }`}
+      >
+        Container
+        <span className={`w-1.5 h-1.5 rounded-full ${getPreviewStatusColor(previewStatus)}`} />
+      </button>
+    </div>
+  );
+
   const previewPane = (
-    <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background/80 overflow-hidden">
-      <div className="h-8 border-b border-border/50 bg-background/40 px-2 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-1">
-          <Button
-            variant={previewEngine === 'instant' ? 'secondary' : 'ghost'}
-            size="sm"
-            className="h-6 px-2 text-[11px] gap-1"
-            onClick={() => setPreviewEngine('instant')}
-            title="Instant Browser Preview (HTML/CSS/JS, React & Next.js)"
-          >
-            <Zap className="h-3 w-3 text-green-500" />
-            Instant Preview
-          </Button>
-          <Button
-            variant={previewEngine === 'webcontainer' ? 'secondary' : 'ghost'}
-            size="sm"
-            className="h-6 px-2 text-[11px] gap-1"
-            onClick={() => {
-              setPreviewEngine('webcontainer');
-              setShowTerminal(true);
-            }}
-            title="Node.js WebContainer (npm install + npm run dev -- --host)"
-          >
-            <Box className="h-3 w-3" />
-            WebContainer
-            <span className={`w-1.5 h-1.5 rounded-full ${getPreviewStatusColor(previewStatus)}`} />
-          </Button>
-        </div>
-      </div>
+    <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background overflow-hidden">
       <div className="flex-1 overflow-hidden relative">
         <div className={previewEngine === 'instant' ? 'h-full w-full' : 'hidden'}>
-          <Preview files={files} />
+          <Preview files={files} headerLeft={previewEngineToggle} />
         </div>
         <div className={previewEngine === 'webcontainer' ? 'h-full w-full' : 'hidden'}>
           <WebContainerPreview
@@ -153,6 +168,7 @@ export function CodeEditor({
             isActive={isWebContainerActive}
             shellCommands={shellCommands}
             shellBatchId={shellBatchId}
+            headerLeft={previewEngineToggle}
             onFileChange={onFileChange}
             onStatusChange={setPreviewStatus}
             onLogsChange={setWebContainerLogs}
@@ -189,72 +205,66 @@ export function CodeEditor({
           : 'h-full flex flex-col'
       }
     >
-      <div className="border-b border-border/50 bg-background/50 shrink-0">
-        <div className="flex items-center justify-between px-3 py-1.5 gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <Code className="h-4 w-4 shrink-0 text-primary" />
-            <span className="text-xs font-medium truncate">{activeFile || 'Workspace'}</span>
-          </div>
-
-          <div className="flex items-center gap-1">
-            {hasFiles && (
-              <div className="flex items-center rounded-md border border-border/60 p-0.5 bg-background/60">
-                <Button
-                  variant={viewMode === 'code' ? 'secondary' : 'ghost'}
-                  size="sm"
-                  className="h-6 px-2 text-xs gap-1"
-                  onClick={() => setViewMode('code')}
-                >
-                  <Code className="h-3 w-3" />
-                  Code
-                </Button>
-                <Button
-                  variant={viewMode === 'split' ? 'secondary' : 'ghost'}
-                  size="sm"
-                  className="h-6 px-2 text-xs gap-1"
-                  onClick={() => setViewMode('split')}
-                >
-                  <Columns2 className="h-3 w-3" />
-                  Split
-                </Button>
-                <Button
-                  variant={viewMode === 'preview' ? 'secondary' : 'ghost'}
-                  size="sm"
-                  className="h-6 px-2 text-xs gap-1"
-                  onClick={() => setViewMode('preview')}
-                >
-                  <Zap className="h-3 w-3" />
-                  Preview
-                </Button>
-              </div>
-            )}
-
-            <Button
-              variant={showTerminal ? 'secondary' : 'ghost'}
-              size="sm"
-              className="h-7 px-2 text-xs gap-1"
-              onClick={() => setShowTerminal((prev) => !prev)}
-              title="Toggle terminal"
-            >
-              <TerminalIcon className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">Terminal</span>
-              {showTerminal ? <ChevronDown className="h-3 w-3" /> : <ChevronUp className="h-3 w-3" />}
-            </Button>
-
+      <div className="h-9 border-b border-border/50 bg-background px-3 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-mono text-foreground/90 truncate">{activeFile || 'workspace'}</span>
+          {activeFile?.toLowerCase().endsWith('.svg') && svgShowSource && (
             <Button
               variant="ghost"
               size="sm"
-              className="h-7 w-7 p-0"
-              onClick={() => setIsFullscreen((prev) => !prev)}
-              title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen editor'}
+              className="h-6 px-2 text-[11px]"
+              onClick={() => setSvgShowSource(false)}
             >
-              {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              Preview
             </Button>
-          </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          {hasFiles && (
+            <div className="flex items-center rounded-md bg-muted/40 p-0.5">
+              {(['code', 'split', 'preview'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setViewMode(mode)}
+                  className={`px-2 py-0.5 rounded text-[11px] capitalize transition-colors ${
+                    viewMode === mode
+                      ? 'bg-background text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <Button
+            variant={showTerminal ? 'secondary' : 'ghost'}
+            size="sm"
+            className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+            onClick={() => setShowTerminal((prev) => !prev)}
+            title="Toggle terminal"
+            aria-label="Toggle terminal"
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+            onClick={() => setIsFullscreen((prev) => !prev)}
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen editor'}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen editor'}
+          >
+            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </Button>
         </div>
       </div>
 
-      <div className="flex-1 overflow-hidden p-1.5 bg-muted/20">
+      <div className="flex-1 overflow-hidden p-1.5 bg-muted/15">
         {showTerminal ? (
           <ResizablePanelGroup direction="vertical" className="h-full">
             <ResizablePanel defaultSize={72} minSize={30}>

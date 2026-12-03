@@ -8,6 +8,54 @@ export interface ProjectFile {
 
 export type ProjectFiles = Record<string, ProjectFile>;
 
+const IMAGE_MIME_MAP: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+};
+
+export function isImageFile(filePath: string): boolean {
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  return ext in IMAGE_MIME_MAP;
+}
+
+export function isRasterImageFile(filePath: string): boolean {
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  return ext in IMAGE_MIME_MAP && ext !== 'svg';
+}
+
+export function getImageMimeType(filePath: string): string {
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  return IMAGE_MIME_MAP[ext] || 'image/png';
+}
+
+export function isDataUrl(content: string): boolean {
+  return /^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(content.trim());
+}
+
+export function extractBase64FromDataUrl(content: string): string | null {
+  const match = content.trim().match(/^data:[^;]+;base64,([\s\S]+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+export function toImageDataUrl(filePath: string, content: string): string {
+  const trimmed = content.trim();
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'svg') {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(content)}`;
+  }
+  return `data:${getImageMimeType(filePath)};base64,${trimmed}`;
+}
+
 export interface ParsedArtifactResult {
   files: ProjectFiles;
   shellCommands: string[];
@@ -37,6 +85,14 @@ const EXT_LANGUAGE_MAP: Record<string, string> = {
   scss: 'scss',
   md: 'markdown',
   svg: 'xml',
+  png: 'image',
+  jpg: 'image',
+  jpeg: 'image',
+  webp: 'image',
+  gif: 'image',
+  bmp: 'image',
+  ico: 'image',
+  avif: 'image',
   xml: 'xml',
   yml: 'yaml',
   yaml: 'yaml',
@@ -167,13 +223,18 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
 
     const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
     const filePathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+    const encodingMatch = attrs.match(/\bencoding=["']([^"']+)["']/i);
     const actionType = typeMatch?.[1]?.toLowerCase();
+    const encoding = encodingMatch?.[1]?.toLowerCase();
 
     if (actionType === 'file' && filePathMatch?.[1]) {
       const normalizedPath = normalizeFilePath(filePathMatch[1]);
       if (!normalizedPath) continue;
+      const stripped = stripOuterCodeFence(body);
+      const isEncodedImage =
+        isRasterImageFile(normalizedPath) && (encoding === 'base64' || isDataUrl(stripped));
       files[normalizedPath] = {
-        content: stripOuterCodeFence(body),
+        content: isEncodedImage ? toImageDataUrl(normalizedPath, stripped) : stripped,
         language: getLanguageFromPath(normalizedPath),
       };
     } else if (actionType === 'shell') {
@@ -261,6 +322,9 @@ export function pickPrimaryFile(files: ProjectFiles): string | null {
 
   const firstSrc = keys.find((k) => k.startsWith('src/') && (k.endsWith('.tsx') || k.endsWith('.jsx')));
   if (firstSrc) return firstSrc;
+
+  const firstCode = keys.find((k) => !isRasterImageFile(k));
+  if (firstCode) return firstCode;
 
   return keys[0];
 }

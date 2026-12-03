@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type ReactElement } from "react"
+import { useState, useRef, type ReactElement } from "react"
 import * as ReactDOM from "react-dom/client"
 import {
   ChevronDown,
@@ -13,6 +13,8 @@ import {
   FileText,
   Edit2,
   FolderPlus,
+  Image as ImageIcon,
+  Upload,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -58,7 +60,30 @@ export function FileExplorer({
   const [renamingItem, setRenamingItem] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState("")
   const [deletingFolder, setDeletingFolder] = useState<string | null>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
   const { toast } = useToast()
+
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files
+    if (!selected || selected.length === 0) return
+
+    Array.from(selected).forEach((file) => {
+      if (!file.type.startsWith("image/")) return
+      const reader = new FileReader()
+      reader.onload = () => {
+        const result = typeof reader.result === "string" ? reader.result : ""
+        if (!result) return
+        const targetPath = `public/images/${file.name}`
+        onFileCreate(targetPath, result)
+      }
+      if (file.name.toLowerCase().endsWith(".svg")) {
+        reader.readAsText(file)
+      } else {
+        reader.readAsDataURL(file)
+      }
+    })
+    e.target.value = ""
+  }
 
   const toggleFolder = (path: string) => {
     const newExpanded = new Set(expandedFolders)
@@ -282,7 +307,7 @@ export function FileExplorer({
   }
 
   const getFileIcon = (filename: string) => {
-    const ext = filename.split(".").pop()
+    const ext = filename.split(".").pop()?.toLowerCase()
     switch (ext) {
       case "tsx":
       case "ts":
@@ -296,6 +321,16 @@ export function FileExplorer({
         return <FileText className="h-4 w-4 text-green-500" />
       case "html":
         return <FileText className="h-4 w-4 text-orange-500" />
+      case "png":
+      case "jpg":
+      case "jpeg":
+      case "webp":
+      case "gif":
+      case "svg":
+      case "ico":
+      case "bmp":
+      case "avif":
+        return <ImageIcon className="h-4 w-4 text-emerald-500" />
       default:
         return <File className="h-4 w-4 text-gray-500" />
     }
@@ -515,34 +550,43 @@ export function FileExplorer({
   }
 
   return (
-    <div className="h-full flex flex-col bg-background/50 backdrop-blur-sm">
-      <div className="p-3 border-b border-border/50">
-        <div className="flex items-center justify-between mb-2">
-          <h2 className="text-sm font-semibold">Explorer</h2>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="sm" className="h-6 w-6 p-0">
-                <Plus className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-40">
-              <DropdownMenuItem onClick={() => startCreating("file", "")}>
-                <FileText className="mr-2 h-4 w-4" />
-                New File
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => startCreating("folder", "")}>
-                <FolderPlus className="mr-2 h-4 w-4" />
-                New Folder
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+    <div className="h-full flex flex-col bg-background">
+      <div className="h-9 px-3 border-b border-border/50 flex items-center justify-between shrink-0">
+        <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Files</span>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground">
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-40">
+            <DropdownMenuItem onClick={() => startCreating("file", "")}>
+              <FileText className="mr-2 h-4 w-4" />
+              New File
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => startCreating("folder", "")}>
+              <FolderPlus className="mr-2 h-4 w-4" />
+              New Folder
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => imageInputRef.current?.click()}>
+              <Upload className="mr-2 h-4 w-4" />
+              Upload Image
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={handleImageUpload}
+        />
       </div>
       <div className="flex-1 overflow-auto p-1">
         {Object.keys(files).length === 0 && !creationType ? (
-          <div className="p-4 text-center text-xs text-muted-foreground space-y-1">
-            <p className="font-medium text-foreground/80">Blank Workspace</p>
-            <p>Generate code with the AI Assistant or click + above to create a file.</p>
+          <div className="px-3 py-6 text-center text-[11px] text-muted-foreground">
+            No files yet
           </div>
         ) : (
           renderTree(fileTree)

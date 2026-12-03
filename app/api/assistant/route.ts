@@ -1,7 +1,13 @@
 import { BASE_PROMPT, CONTINUE_PROMPT, getSystemPrompt } from '@/prompts/system-prompt';
 import { NextRequest, NextResponse } from 'next/server';
 import { GoogleGenerativeAI, type Part } from '@google/generative-ai';
-import type { TechStack } from '@/lib/parse-artifact';
+import { deflateSync } from 'zlib';
+import {
+  isDataUrl,
+  isRasterImageFile,
+  type TechStack,
+} from '@/lib/parse-artifact';
+import { uploadBase64ToImgBB } from '@/lib/imgbb';
 
 interface ChatHistoryItem {
   role: 'user' | 'assistant' | 'model';
@@ -14,6 +20,11 @@ interface ImageAttachment {
   data: string;
 }
 
+interface HostedImageLink {
+  path: string;
+  url: string;
+}
+
 interface RequestBody {
   prompt?: string;
   images?: ImageAttachment[];
@@ -21,6 +32,7 @@ interface RequestBody {
   currentFiles?: Record<string, { content: string; language?: string }>;
   stack?: TechStack;
   apiKey?: string;
+  imgbbApiKey?: string;
   model?: string;
   stream?: boolean;
 }
@@ -28,7 +40,14 @@ interface RequestBody {
 type StreamEvent =
   | { type: 'decision'; id: string; label: string; detail?: string }
   | { type: 'progress'; chars: number }
-  | { type: 'done'; text: string; model: string; requestedStack: TechStack }
+  | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
+  | {
+      type: 'done';
+      text: string;
+      model: string;
+      requestedStack: TechStack;
+      generatedImageLinks?: HostedImageLink[];
+    }
   | { type: 'error'; error: string; code?: string };
 
 function isFallbackEligibleError(err: unknown): boolean {
@@ -66,6 +85,177 @@ const DEFAULT_MODELS = [
   'gemini-flash-latest',
   'gemini-3.6-flash',
 ];
+
+const IMAGE_GENERATION_MODELS = [
+  'gemini-2.5-flash-image',
+  'gemini-3.1-flash-image-preview',
+  'gemini-2.0-flash-exp-image-generation',
+];
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function createFallbackGradientPng(seedText: string): string {
+  const width = 512;
+  const height = 320;
+  let hash = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+    hash ^= seedText.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const r1 = 35 + ((hash >>> 0) % 90);
+  const g1 = 45 + ((hash >>> 8) % 95);
+  const b1 = 95 + ((hash >>> 16) % 120);
+  const r2 = 120 + ((hash >>> 4) % 110);
+  const g2 = 70 + ((hash >>> 12) % 110);
+  const b2 = 150 + ((hash >>> 20) % 90);
+
+  const stride = width * 3 + 1;
+  const raw = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * stride;
+    raw[rowOffset] = 0; // filter type None
+    const ty = y / (height - 1);
+    for (let x = 0; x < width; x++) {
+      const tx = x / (width - 1);
+      const t = tx * 0.65 + ty * 0.35;
+      const px = rowOffset + 1 + x * 3;
+      raw[px] = Math.round(r1 + (r2 - r1) * t);
+      raw[px + 1] = Math.round(g1 + (g2 - g1) * t);
+      raw[px + 2] = Math.round(b1 + (b2 - b1) * t);
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const pngBuffer = Buffer.concat([
+    signature,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', deflateSync(raw)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return `data:image/png;base64,${pngBuffer.toString('base64')}`;
+}
+
+async function generateImageWithGemini(
+  apiKey: string,
+  imagePrompt: string
+): Promise<{ dataUrl: string; modelUsed?: string; isFallback: boolean }> {
+  for (const imgModel of IMAGE_GENERATION_MODELS) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${imgModel}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: imagePrompt }] }],
+            generationConfig: {
+              responseModalities: ['TEXT', 'IMAGE'],
+            },
+          }),
+        }
+      );
+
+      if (!res.ok) continue;
+      const json = await res.json();
+      const parts = json?.candidates?.[0]?.content?.parts;
+      if (!Array.isArray(parts)) continue;
+
+      for (const part of parts) {
+        const inline = part?.inlineData;
+        if (inline?.data && typeof inline.data === 'string') {
+          const mime =
+            typeof inline.mimeType === 'string' && inline.mimeType.startsWith('image/')
+              ? inline.mimeType
+              : 'image/png';
+          return {
+            dataUrl: `data:${mime};base64,${inline.data}`,
+            modelUsed: imgModel,
+            isFallback: false,
+          };
+        }
+      }
+    } catch {
+      // Try next image-capable model
+    }
+  }
+
+  return {
+    dataUrl: createFallbackGradientPng(imagePrompt),
+    isFallback: true,
+  };
+}
+
+async function resolveImageActionsInText(
+  rawText: string,
+  apiKey: string,
+  imgbbKey: string,
+  onDecision?: (label: string, detail?: string) => void
+): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
+  const imageTagRegex = /<boltAction\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  const matches = Array.from(rawText.matchAll(imageTagRegex));
+  if (matches.length === 0) return { text: rawText, hostedLinks: [] };
+
+  let updated = rawText;
+  const hostedLinks: HostedImageLink[] = [];
+
+  for (const match of matches.slice(0, 6)) {
+    const fullTag = match[0];
+    const attrs = match[1];
+    const promptBody = match[2].trim();
+    const pathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+    const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
+
+    onDecision?.(`Generating image ${filePath}`);
+    const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
+    onDecision?.(
+      generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
+      generated.modelUsed
+    );
+
+    if (imgbbKey && !generated.isFallback) {
+      const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
+      if (uploaded) {
+        hostedLinks.push({ path: filePath, url: uploaded.url });
+        onDecision?.(`Hosted ${filePath} on ImgBB`, uploaded.url);
+      }
+    }
+
+    const replacement = `<boltAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</boltAction>`;
+    updated = updated.replace(fullTag, replacement);
+  }
+
+  return { text: updated, hostedLinks };
+}
 
 function getStackInstruction(stack: TechStack = 'auto'): string {
   switch (stack) {
@@ -126,7 +316,9 @@ ${getStackInstruction(stack)}
 
 CRITICAL RESPONSE RULES:
 - Wrap all generated or updated files and shell commands inside a single <boltArtifact id="project-update" title="..." stack="...">...</boltArtifact>.
-- Every file must use <boltAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</boltAction>.
+- Every code/text/SVG file must use <boltAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</boltAction>.
+- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <boltAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</boltAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
+- For vector logos, icons, and diagrams, emit <boltAction type="file" filePath="public/logo.svg">...</boltAction> with inline SVG markup.
 - Never put markdown \`\`\` fences inside <boltAction> tags.
 - Always provide complete, runnable code with no TODOs or truncated placeholders.
 - Keep explanations concise outside the <boltArtifact> tag.`;
@@ -149,6 +341,10 @@ function buildFilesContext(currentFiles?: Record<string, { content: string; lang
 
   for (const [path, file] of entries) {
     const content = file?.content ?? '';
+    if (isDataUrl(content) || isRasterImageFile(path)) {
+      parts.push(`--- ${path} (image asset available in workspace) ---`);
+      continue;
+    }
     if (total + content.length > maxTotalChars) {
       parts.push(`--- ${path} (truncated, ${content.length} chars) ---`);
       continue;
@@ -205,6 +401,7 @@ export async function POST(req: NextRequest) {
     }
 
     const resolvedApiKey = process.env.GEMINI_API_KEY?.trim() || body.apiKey?.trim() || '';
+    const resolvedImgbbKey = process.env.IMGBB_API_KEY?.trim() || body.imgbbApiKey?.trim() || '';
     if (!resolvedApiKey) {
       return NextResponse.json(
         {
@@ -223,20 +420,29 @@ export async function POST(req: NextRequest) {
     const effectivePrompt =
       prompt ||
       'Implement or replicate the UI, layout, typography, color palette, and interactive behavior shown in the attached reference image(s).';
-    const imageInstruction =
-      validImages.length > 0
-        ? `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully and build matching code.`
-        : '';
-    const userText = `${filesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
-    const userParts: Array<string | Part> = [
-      userText,
-      ...validImages.map((img) => ({
-        inlineData: {
-          mimeType: img.mimeType,
-          data: img.data,
-        },
-      })),
-    ];
+
+    const buildUserParts = (hostedUserImages: Array<{ name: string; url: string }>): Array<string | Part> => {
+      let imageInstruction = '';
+      if (validImages.length > 0) {
+        const hostedList =
+          hostedUserImages.length > 0
+            ? '\nHosted ImgBB URLs for the attached image(s):\n' +
+              hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n') +
+              '\nIf the user asks to use, embed, display, or reference their attached image in the website/app (e.g. hero image, avatar, logo, product card, CSS background), use these exact ImgBB URL(s) directly in <img src="..."> or CSS url(...).'
+            : '';
+        imageInstruction = `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully.${hostedList}`;
+      }
+      const text = `${filesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+      return [
+        text,
+        ...validImages.map((img) => ({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
+          },
+        })),
+      ];
+    };
 
     const candidateModels = body.model?.trim()
       ? [body.model.trim(), ...DEFAULT_MODELS.filter((m) => m !== body.model?.trim())]
@@ -269,6 +475,25 @@ export async function POST(req: NextRequest) {
               `mode ${stack}`,
             ].filter(Boolean);
             emitDecision('Prepared workspace context', contextParts.join(' · '));
+
+            const uploadedUserImages: Array<{ name: string; url: string }> = [];
+            if (validImages.length > 0 && resolvedImgbbKey) {
+              for (let idx = 0; idx < validImages.length; idx++) {
+                const img = validImages[idx];
+                const imgName = img.name || `image-${idx + 1}`;
+                emitDecision(`Uploading ${imgName} to ImgBB`);
+                const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
+                if (uploaded) {
+                  uploadedUserImages.push({ name: imgName, url: uploaded.url });
+                  emitDecision(`ImgBB ready: ${imgName}`, uploaded.url);
+                }
+              }
+              if (uploadedUserImages.length > 0) {
+                emit({ type: 'uploaded_images', images: uploadedUserImages });
+              }
+            }
+
+            const userParts = buildUserParts(uploadedUserImages);
 
             let lastError: unknown = null;
 
@@ -307,14 +532,15 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const fileRegex = /<boltAction\b[^>]*type=["']file["'][^>]*>/gi;
+                  const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
                   let match: RegExpExecArray | null;
                   while ((match = fileRegex.exec(fullText)) !== null) {
                     const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
                     const filePath = pathMatch?.[1];
                     if (filePath && !seenFiles.has(filePath)) {
                       seenFiles.add(filePath);
-                      emitDecision(`Writing ${filePath}`);
+                      const isImgTag = /type=["']image["']/i.test(match[0]);
+                      emitDecision(isImgTag ? `Planned image ${filePath}` : `Writing ${filePath}`);
                     }
                   }
 
@@ -363,11 +589,21 @@ export async function POST(req: NextRequest) {
                   continues++;
                 }
 
+                const resolvedImgResult = await resolveImageActionsInText(
+                  fullText,
+                  resolvedApiKey,
+                  resolvedImgbbKey,
+                  emitDecision
+                );
+                fullText = resolvedImgResult.text;
+
                 emit({
                   type: 'done',
                   text: fullText,
                   model: modelName,
                   requestedStack: stack,
+                  generatedImageLinks:
+                    resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
                 });
                 controller.close();
                 return;
@@ -403,6 +639,19 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const uploadedUserImages: Array<{ name: string; url: string }> = [];
+    if (validImages.length > 0 && resolvedImgbbKey) {
+      for (let idx = 0; idx < validImages.length; idx++) {
+        const img = validImages[idx];
+        const imgName = img.name || `image-${idx + 1}`;
+        const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
+        if (uploaded) {
+          uploadedUserImages.push({ name: imgName, url: uploaded.url });
+        }
+      }
+    }
+    const nonStreamUserParts = buildUserParts(uploadedUserImages);
+
     let lastError: unknown = null;
 
     for (const modelName of candidateModels) {
@@ -416,7 +665,7 @@ export async function POST(req: NextRequest) {
           history: formattedHistory,
         });
 
-        let result = await chat.sendMessage(userParts);
+        let result = await chat.sendMessage(nonStreamUserParts);
         let response = result.response;
         let text = response.text();
         let fullText = text;
@@ -436,10 +685,15 @@ export async function POST(req: NextRequest) {
           continues++;
         }
 
+        const resolvedImgResult = await resolveImageActionsInText(fullText, resolvedApiKey, resolvedImgbbKey);
+        fullText = resolvedImgResult.text;
+
         return NextResponse.json({
           text: fullText,
           model: modelName,
           requestedStack: stack,
+          uploadedImages: uploadedUserImages,
+          generatedImageLinks: resolvedImgResult.hostedLinks,
         });
       } catch (err: unknown) {
         lastError = err;

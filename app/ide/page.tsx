@@ -15,6 +15,8 @@ import {
   getLanguageFromPath,
   pickPrimaryFile,
   detectProjectStack,
+  extractBase64FromDataUrl,
+  isDataUrl,
   ProjectFiles,
   TechStack,
   ConcreteStack,
@@ -171,6 +173,13 @@ export default function IDEPage() {
           });
         }
 
+        if (isDataUrl(content)) {
+          const b64 = extractBase64FromDataUrl(content);
+          if (b64) {
+            folder?.file(fileName, b64, { base64: true });
+            return;
+          }
+        }
         folder?.file(fileName, content);
       });
 
@@ -260,64 +269,73 @@ export default function IDEPage() {
   };
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden bg-muted/40 p-2 gap-2">
-      <header className="h-11 px-3.5 rounded-xl border border-border/60 flex justify-between items-center bg-background/95 backdrop-blur-sm shadow-sm shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="flex flex-col h-screen overflow-hidden bg-muted/30 p-1.5 gap-1.5">
+      <header className="h-10 px-3 rounded-xl border border-border/50 flex justify-between items-center bg-background shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Link href="/" className="flex items-center gap-2 hover:opacity-80 transition-opacity">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-foreground text-background">
-              <Code2 className="h-3.5 w-3.5" />
-            </div>
-            <span className="font-semibold tracking-tight text-sm">crux.ai</span>
+            <Code2 className="h-4 w-4 text-foreground" />
+            <span className="font-medium tracking-tight text-xs">crux.ai</span>
           </Link>
-          <span className="text-border select-none">/</span>
+          <span className="text-border/80 select-none">/</span>
           <span className="text-xs font-mono text-muted-foreground truncate">
             {workspaceStack ? STACK_LABELS[workspaceStack] : 'blank'}
           </span>
-          <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground ml-2 pl-2.5 border-l border-border/60">
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${webcontainer
-                ? 'bg-emerald-500'
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground/80 ml-1.5 pl-2 border-l border-border/50"
+            title={
+              webcontainer
+                ? 'WebContainer ready'
                 : webContainerLoading
-                  ? 'bg-amber-500 animate-pulse'
-                  : 'bg-rose-500'
-                }`}
+                  ? 'Booting WebContainer'
+                  : 'WebContainer offline'
+            }
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                webcontainer
+                  ? 'bg-emerald-500'
+                  : webContainerLoading
+                    ? 'bg-amber-500 animate-pulse'
+                    : 'bg-rose-500'
+              }`}
             />
-            {webcontainer ? 'container ready' : webContainerLoading ? 'booting container' : 'container offline'}
+            {webcontainer ? 'ready' : webContainerLoading ? 'booting' : 'offline'}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1">
           <ThemeToggle />
           <Button
             onClick={handleClearWorkspace}
             disabled={!Object.keys(files).length}
             variant="ghost"
             size="sm"
-            className="h-8 text-xs"
-            title="Clear all files to a blank project"
+            className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+            title="Clear workspace"
+            aria-label="Clear workspace"
           >
-            <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-            Clear
+            <Trash2 className="h-3.5 w-3.5" />
           </Button>
           <Button
             onClick={handleDownloadZip}
             disabled={!Object.keys(files).length}
-            variant="outline"
+            variant="ghost"
             size="sm"
-            className="h-8 text-xs"
+            className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground"
+            title="Download zip"
+            aria-label="Download zip"
           >
-            <Download className="h-3.5 w-3.5 mr-1.5" />
-            Download
+            <Download className="h-3.5 w-3.5" />
           </Button>
         </div>
       </header>
 
       <ResizablePanelGroup direction="horizontal" className="flex-1 overflow-hidden">
         <ResizablePanel
-          defaultSize={18}
-          minSize={14}
+          defaultSize={17}
+          minSize={13}
           maxSize={28}
-          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+          className="rounded-xl border border-border/50 bg-background overflow-hidden"
         >
           <FileExplorer
             files={files}
@@ -332,9 +350,9 @@ export default function IDEPage() {
         </ResizablePanel>
         <ResizableHandle withHandle />
         <ResizablePanel
-          defaultSize={57}
+          defaultSize={58}
           minSize={35}
-          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+          className="rounded-xl border border-border/50 bg-background overflow-hidden"
         >
           <CodeEditor
             files={files}
@@ -353,13 +371,14 @@ export default function IDEPage() {
           defaultSize={25}
           minSize={20}
           maxSize={40}
-          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+          className="rounded-xl border border-border/50 bg-background overflow-hidden"
         >
           <AIChat
             files={files}
             selectedStack={selectedStack}
             onStackChange={setSelectedStack}
             onGenerateFiles={handleGenerateFromAI}
+            onSelectFile={handleFileSelect}
           />
         </ResizablePanel>
       </ResizablePanelGroup>

@@ -1,30 +1,109 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, type ReactNode } from 'react';
 import { RefreshCw, Maximize2, Minimize2, ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { transform } from 'sucrase';
-import { ProjectFiles, detectProjectStack } from '@/lib/parse-artifact';
+import {
+  ProjectFiles,
+  detectProjectStack,
+  isImageFile,
+  toImageDataUrl,
+} from '@/lib/parse-artifact';
+
+function buildAssetFiles(files: ProjectFiles): {
+  exactAssets: Record<string, string>;
+  assetLookup: Record<string, string>;
+} {
+  const exactAssets: Record<string, string> = {};
+  const assetLookup: Record<string, string> = {};
+  const basenameCounts: Record<string, number> = {};
+
+  for (const [path, file] of Object.entries(files)) {
+    if (!isImageFile(path)) continue;
+    const dataUrl = toImageDataUrl(path, file.content);
+    exactAssets[path] = dataUrl;
+    const base = path.split('/').pop() || path;
+    basenameCounts[base] = (basenameCounts[base] || 0) + 1;
+  }
+
+  for (const [path, dataUrl] of Object.entries(exactAssets)) {
+    const clean = path.replace(/^\/+/, '');
+    const withoutPublic = clean.replace(/^public\//, '');
+    assetLookup[clean] = dataUrl;
+    assetLookup['/' + clean] = dataUrl;
+    assetLookup['./' + clean] = dataUrl;
+    assetLookup[withoutPublic] = dataUrl;
+    assetLookup['/' + withoutPublic] = dataUrl;
+    assetLookup['./' + withoutPublic] = dataUrl;
+
+    const base = clean.split('/').pop() || clean;
+    if (basenameCounts[base] === 1 && !assetLookup[base]) {
+      assetLookup[base] = dataUrl;
+    }
+  }
+
+  return { exactAssets, assetLookup };
+}
+
+function resolveAssetRef(rawRef: string, assetLookup: Record<string, string>): string | null {
+  const trimmed = rawRef.trim();
+  if (!trimmed || /^(?:https?:|data:|blob:|mailto:|tel:|#)/i.test(trimmed)) return null;
+  const noQuery = trimmed.split(/[?#]/)[0];
+  const candidates = [
+    noQuery,
+    noQuery.replace(/^\.\//, ''),
+    noQuery.replace(/^\/+/, ''),
+    'public/' + noQuery.replace(/^\/+/, '').replace(/^\.\//, ''),
+  ];
+  for (const candidate of candidates) {
+    if (assetLookup[candidate]) return assetLookup[candidate];
+  }
+  const base = noQuery.split('/').pop();
+  if (base && assetLookup[base]) return assetLookup[base];
+  return null;
+}
+
+function rewriteCssAssetUrls(css: string, assetLookup: Record<string, string>): string {
+  return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (full, quote, ref) => {
+    const resolved = resolveAssetRef(ref, assetLookup);
+    return resolved ? `url(${quote || '"'}${resolved}${quote || '"'})` : full;
+  });
+}
+
+function rewriteHtmlAssetRefs(html: string, assetLookup: Record<string, string>): string {
+  let out = html.replace(
+    /\b(src|href|poster)=(["'])([^"']+)\2/gi,
+    (full, attr, quote, val) => {
+      const resolved = resolveAssetRef(val, assetLookup);
+      return resolved ? `${attr}=${quote}${resolved}${quote}` : full;
+    }
+  );
+  out = rewriteCssAssetUrls(out, assetLookup);
+  return out;
+}
 
 interface PreviewProps {
   files: ProjectFiles;
+  headerLeft?: ReactNode;
 }
 
 function buildStaticHtmlPreview(files: ProjectFiles): string | null {
   const stack = detectProjectStack(files);
   const htmlEntry = files['index.html'] || files['public/index.html'];
+  const { assetLookup } = buildAssetFiles(files);
 
   if (stack === 'node') {
     if (files['public/index.html']) {
       let html = files['public/index.html'].content;
       const cssContent = Object.entries(files)
         .filter(([p]) => p.startsWith('public/') && p.endsWith('.css'))
-        .map(([, f]) => f.content)
+        .map(([, f]) => rewriteCssAssetUrls(f.content, assetLookup))
         .join('\n');
       if (cssContent && html.includes('</head>')) {
         html = html.replace('</head>', `<style>${cssContent}</style></head>`);
       }
-      return html;
+      return rewriteHtmlAssetRefs(html, assetLookup);
     }
 
     return `<!DOCTYPE html>
@@ -49,14 +128,14 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
       const cleanPath = href.replace(/^\.?\//, '');
       if (files[cleanPath]) {
         inlinedCssPaths.add(cleanPath);
-        return `<style>\n${files[cleanPath].content}\n</style>`;
+        return `<style>\n${rewriteCssAssetUrls(files[cleanPath].content, assetLookup)}\n</style>`;
       }
       return full;
     });
 
     const remainingCss = Object.entries(files)
       .filter(([path]) => path.endsWith('.css') && !inlinedCssPaths.has(path))
-      .map(([, f]) => f.content)
+      .map(([, f]) => rewriteCssAssetUrls(f.content, assetLookup))
       .join('\n');
 
     if (remainingCss) {
@@ -96,7 +175,7 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
       }
     }
 
-    return html;
+    return rewriteHtmlAssetRefs(html, assetLookup);
   }
 
   return null;
@@ -107,14 +186,19 @@ function escapeHtml(text: string): string {
 }
 
 function buildReactRuntimePreview(files: ProjectFiles): string {
-  const cssContent = Object.entries(files)
-    .filter(([path]) => path.endsWith('.css'))
-    .map(([, f]) =>
-      f.content
-        .replace(/@tailwind\s+[^;]+;/g, '')
-        .replace(/@import\s+["']tailwindcss[^"']*["'];?/g, '')
-    )
-    .join('\n');
+  const { exactAssets, assetLookup } = buildAssetFiles(files);
+
+  const cssContent = rewriteCssAssetUrls(
+    Object.entries(files)
+      .filter(([path]) => path.endsWith('.css'))
+      .map(([, f]) =>
+        f.content
+          .replace(/@tailwind\s+[^;]+;/g, '')
+          .replace(/@import\s+["']tailwindcss[^"']*["'];?/g, '')
+      )
+      .join('\n'),
+    assetLookup
+  );
 
   const sourceFiles: Record<string, string> = {};
   const compiledModules: Record<string, string> = {};
@@ -181,6 +265,28 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   const appFile = appCandidates.find((p) => compiledModules[p]) || Object.keys(compiledModules)[0] || null;
 
   if (!appFile && !entryFile) {
+    const imageEntries = Object.entries(exactAssets);
+    if (imageEntries.length > 0) {
+      const cards = imageEntries
+        .map(
+          ([path, url]) => `
+            <figure style="margin:0;border:1px solid #27272a;border-radius:10px;overflow:hidden;background:#18181b;">
+              <img src="${url}" alt="${escapeHtml(path)}" style="display:block;width:100%;max-height:360px;object-fit:contain;background:#09090b;" />
+              <figcaption style="padding:8px 12px;font-family:ui-monospace,monospace;font-size:12px;color:#a1a1aa;">${escapeHtml(path)}</figcaption>
+            </figure>`
+        )
+        .join('');
+      return `<!DOCTYPE html>
+<html lang="en">
+  <head><meta charset="UTF-8" /></head>
+  <body style="margin:0;padding:24px;background:#09090b;color:#e4e4e7;font-family:system-ui,sans-serif;">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;max-width:960px;margin:0 auto;">
+      ${cards}
+    </div>
+  </body>
+</html>`;
+    }
+
     return `<!DOCTYPE html>
 <html lang="en">
   <head><meta charset="UTF-8" /></head>
@@ -210,7 +316,12 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
     let m: RegExpExecArray | null;
     while ((m = importRegex.exec(content)) !== null) {
       const pkg = m[1];
-      if (!builtinPkgs.has(pkg) && !pkg.startsWith('@/')) {
+      if (
+        !builtinPkgs.has(pkg) &&
+        !pkg.startsWith('@/') &&
+        !pkg.startsWith('/') &&
+        !/\.(?:png|jpe?g|webp|gif|svg|ico|bmp|avif|css|scss)$/i.test(pkg)
+      ) {
         extraImports.push(pkg);
       }
     }
@@ -223,6 +334,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
 
   const serializedModules = JSON.stringify(compiledModules).replace(/<\/script>/gi, '<\\/script>');
   const serializedJson = JSON.stringify(jsonModules).replace(/<\/script>/gi, '<\\/script>');
+  const serializedAssets = JSON.stringify(exactAssets).replace(/<\/script>/gi, '<\\/script>');
+  const serializedAssetLookup = JSON.stringify(assetLookup).replace(/<\/script>/gi, '<\\/script>');
   const serializedExtraImports = JSON.stringify(extraImports);
   const targetEntry = JSON.stringify(entryFile || '');
   const targetApp = JSON.stringify(appFile || '');
@@ -302,10 +415,66 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         const React = ReactMod.default || ReactMod;
         window.React = React;
 
+        const assetFiles = ${serializedAssets};
+        const assetLookup = ${serializedAssetLookup};
+
+        function resolveRuntimeAsset(raw) {
+          if (typeof raw !== 'string') return raw;
+          const trimmed = raw.trim();
+          if (!trimmed || /^(?:https?:|data:|blob:|#)/i.test(trimmed)) return raw;
+          const noQuery = trimmed.split(/[?#]/)[0];
+          const candidates = [
+            noQuery,
+            noQuery.replace(/^\\.\\//, ''),
+            noQuery.replace(/^\\/+/, ''),
+            'public/' + noQuery.replace(/^\\/+/, '').replace(/^\\.\\//, ''),
+          ];
+          for (const c of candidates) {
+            if (assetLookup[c]) return assetLookup[c];
+          }
+          const base = noQuery.split('/').pop();
+          if (base && assetLookup[base]) return assetLookup[base];
+          return raw;
+        }
+
+        const WrappedReact = Object.assign({}, React, {
+          createElement(type, props, ...children) {
+            if (props && typeof props === 'object') {
+              let nextProps = props;
+              if ((type === 'img' || type === 'source') && typeof props.src === 'string') {
+                const resolvedSrc = resolveRuntimeAsset(props.src);
+                if (resolvedSrc !== props.src) {
+                  nextProps = Object.assign({}, nextProps, { src: resolvedSrc });
+                }
+              }
+              if (props.style && typeof props.style.backgroundImage === 'string') {
+                const nextBg = props.style.backgroundImage.replace(
+                  /url\\(\\s*(['"]?)([^'")]+)\\1\\s*\\)/gi,
+                  (full, q, ref) => {
+                    const resolved = resolveRuntimeAsset(ref);
+                    return resolved !== ref ? 'url(' + (q || '"') + resolved + (q || '"') + ')' : full;
+                  }
+                );
+                if (nextBg !== props.style.backgroundImage) {
+                  nextProps = Object.assign({}, nextProps, {
+                    style: Object.assign({}, props.style, { backgroundImage: nextBg }),
+                  });
+                }
+              }
+              return React.createElement(type, nextProps, ...children);
+            }
+            return React.createElement(type, props, ...children);
+          },
+        });
+
         const NextLink = ({ href, children, ...rest }) =>
-          React.createElement('a', { href: typeof href === 'string' ? href : '#', ...rest }, children);
+          WrappedReact.createElement('a', { href: typeof href === 'string' ? href : '#', ...rest }, children);
         const NextImage = ({ src, alt, ...rest }) =>
-          React.createElement('img', { src: typeof src === 'string' ? src : '', alt: alt || '', ...rest });
+          WrappedReact.createElement('img', {
+            src: typeof src === 'string' ? resolveRuntimeAsset(src) : src?.src || '',
+            alt: alt || '',
+            ...rest,
+          });
 
         const externalCache = {
           'react': Object.assign({}, ReactMod, { default: React, __esModule: true }),
@@ -397,7 +566,28 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
           moduleCache[filePath] = module;
 
           const localRequire = (req) => {
-            if (req.endsWith('.css') || req.endsWith('.scss') || req.endsWith('.svg') || req.endsWith('.png')) {
+            if (/\\.(?:png|jpe?g|webp|gif|svg|ico|bmp|avif)(?:[?#].*)?$/i.test(req)) {
+              const direct = resolveRuntimeAsset(req);
+              if (direct !== req) return direct;
+              if (req.startsWith('.')) {
+                const baseParts = filePath.split('/').slice(0, -1);
+                for (const part of req.split('/')) {
+                  if (part === '.' || part === '') continue;
+                  if (part === '..') baseParts.pop();
+                  else baseParts.push(part);
+                }
+                const rel = baseParts.join('/');
+                if (assetFiles[rel]) return assetFiles[rel];
+                if (assetLookup[rel]) return assetLookup[rel];
+              } else if (req.startsWith('@/')) {
+                const stripped = req.slice(2);
+                const srcKey = 'src/' + stripped;
+                if (assetFiles[srcKey]) return assetFiles[srcKey];
+                if (assetFiles[stripped]) return assetFiles[stripped];
+              }
+              return '';
+            }
+            if (req.endsWith('.css') || req.endsWith('.scss')) {
               return {};
             }
             if (externalCache[req]) return externalCache[req];
@@ -407,7 +597,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
           };
 
           const fn = new Function('require', 'module', 'exports', 'React', compiled);
-          fn(localRequire, module, module.exports, React);
+          fn(localRequire, module, module.exports, WrappedReact);
           return module.exports;
         }
 
@@ -432,7 +622,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
 </html>`;
 }
 
-export function Preview({ files }: PreviewProps) {
+export function Preview({ files, headerLeft }: PreviewProps) {
   const [previewContent, setPreviewContent] = useState('');
   const [renderKey, setRenderKey] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
@@ -467,10 +657,11 @@ export function Preview({ files }: PreviewProps) {
         isFullscreen ? 'fixed inset-0 z-50 bg-background flex flex-col' : 'h-full flex flex-col bg-background/20'
       }
     >
-      <div className="h-9 border-b border-border/50 flex items-center justify-between px-3 bg-background/40 shrink-0">
-        <div className="flex items-center gap-2">
-          <span className="inline-block w-2 h-2 rounded-full bg-green-500" />
-          <span className="text-xs font-medium">Instant Browser Preview</span>
+      <div className="h-8 border-b border-border/50 flex items-center justify-between px-2.5 bg-background shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {headerLeft ?? (
+            <span className="text-[11px] font-mono text-muted-foreground">preview</span>
+          )}
         </div>
         <div className="flex items-center gap-1">
           <Button

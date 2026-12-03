@@ -481,6 +481,11 @@ export default function GetStartedPage() {
     return skipPatterns.some((pattern) => pattern.test(path))
   }
 
+  const isRasterImage = (filename: string): boolean => {
+    const ext = filename.split(".").pop()?.toLowerCase() || ""
+    return ["png", "jpg", "jpeg", "webp", "gif", "ico", "bmp", "avif"].includes(ext)
+  }
+
   // Helper function to read file content
   const readFileContent = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
@@ -491,16 +496,17 @@ export default function GetStartedPage() {
         if (typeof result === "string") {
           resolve(result)
         } else {
-          // For binary files, just store a placeholder
-          // The actual binary content will be handled separately
           resolve(`// Binary file: ${file.name}\n// Size: ${formatFileSize(file.size)}\n// This file will be preserved in its original binary format`)
         }
       }
 
       reader.onerror = () => reject(new Error("Failed to read file"))
 
-      // Always read as text - binary files will be handled separately
-      reader.readAsText(file)
+      if (isRasterImage(file.name)) {
+        reader.readAsDataURL(file)
+      } else {
+        reader.readAsText(file)
+      }
     })
   }
 
@@ -628,6 +634,14 @@ export default function GetStartedPage() {
       rs: "rust",
       xml: "xml",
       svg: "xml",
+      png: "image",
+      jpg: "image",
+      jpeg: "image",
+      webp: "image",
+      gif: "image",
+      ico: "image",
+      bmp: "image",
+      avif: "image",
       yml: "yaml",
       yaml: "yaml",
       sh: "shell",
