@@ -64,27 +64,106 @@ function isFallbackEligibleError(err: unknown): boolean {
   );
 }
 
-function classifyError(error: unknown): { message: string; isAuthError: boolean } {
-  const rawMessage = error instanceof Error ? error.message : 'Failed to process AI request.';
-  const isAuthError =
-    rawMessage.includes('API_KEY_INVALID') ||
-    rawMessage.includes('API key not valid') ||
-    rawMessage.includes('401') ||
-    rawMessage.includes('403');
+function classifyError(error: unknown): { message: string; code: string; status: number } {
+  const raw = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+
+  if (
+    raw.includes('api_key_invalid') ||
+    raw.includes('api key not valid') ||
+    raw.includes('401') ||
+    raw.includes('403') ||
+    raw.includes('permission_denied') ||
+    raw.includes('unauthenticated')
+  ) {
+    return {
+      message: 'Access key is missing or invalid. Please check your key in Settings.',
+      code: 'INVALID_API_KEY',
+      status: 401,
+    };
+  }
+
+  if (
+    raw.includes('429') ||
+    raw.includes('resource_exhausted') ||
+    raw.includes('quota') ||
+    raw.includes('rate limit') ||
+    raw.includes('too many requests')
+  ) {
+    return {
+      message: 'Usage limit reached. Please wait a moment and try again.',
+      code: 'RATE_LIMIT',
+      status: 429,
+    };
+  }
+
+  if (
+    raw.includes('503') ||
+    raw.includes('502') ||
+    raw.includes('504') ||
+    raw.includes('unavailable') ||
+    raw.includes('overloaded') ||
+    raw.includes('high demand') ||
+    raw.includes('timeout') ||
+    raw.includes('fetch failed') ||
+    raw.includes('econnreset')
+  ) {
+    return {
+      message: 'Crux AI is temporarily busy. Please try again in a few seconds.',
+      code: 'SERVICE_BUSY',
+      status: 503,
+    };
+  }
+
+  if (
+    raw.includes('safety') ||
+    raw.includes('recitation') ||
+    raw.includes('prohibited') ||
+    raw.includes('blocked')
+  ) {
+    return {
+      message: 'Unable to fulfill that request. Please rephrase and try again.',
+      code: 'CONTENT_BLOCKED',
+      status: 400,
+    };
+  }
+
+  if (raw.includes('413') || raw.includes('too large') || raw.includes('context length')) {
+    return {
+      message: 'Request is too large. Try shortening your prompt or removing extra attachments.',
+      code: 'REQUEST_TOO_LARGE',
+      status: 400,
+    };
+  }
+
   return {
-    message: isAuthError
-      ? 'Invalid Gemini API key. Please check your GEMINI_API_KEY or update it in AI settings.'
-      : rawMessage,
-    isAuthError,
+    message: 'Something went wrong while generating your response. Please try again.',
+    code: 'AI_ERROR',
+    status: 500,
   };
 }
 
-const DEFAULT_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-flash-latest',
-  'gemini-3.6-flash',
-];
+const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
+  'crux-fast': {
+    label: 'Crux Fast',
+    models: ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.5-flash'],
+  },
+  'crux-simple': {
+    label: 'Crux Simple',
+    models: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'],
+  },
+  'crux-advance': {
+    label: 'Crux Advance',
+    models: ['gemini-pro-latest', 'gemini-3.6-flash', 'gemini-3.5-flash'],
+  },
+};
+
+function resolveModelTier(requested?: string): { tierId: string; label: string; models: string[] } {
+  const key = requested?.trim().toLowerCase() || '';
+  if (key && CRUX_MODEL_TIERS[key]) {
+    return { tierId: key, ...CRUX_MODEL_TIERS[key] };
+  }
+  return { tierId: 'crux-simple', ...CRUX_MODEL_TIERS['crux-simple'] };
+}
 
 const IMAGE_GENERATION_MODELS = [
   'gemini-2.5-flash-image',
@@ -238,8 +317,7 @@ async function resolveImageActionsInText(
     onDecision?.(`Generating image ${filePath}`);
     const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
     onDecision?.(
-      generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
-      generated.modelUsed
+      generated.isFallback ? `Prepared fallback visual ${filePath}` : `Generated image ${filePath}`
     );
 
     if (imgbbKey && !generated.isFallback) {
@@ -405,8 +483,7 @@ export async function POST(req: NextRequest) {
     if (!resolvedApiKey) {
       return NextResponse.json(
         {
-          error:
-            'No Gemini API key configured. Add GEMINI_API_KEY to .env.local or paste your key in the AI Assistant settings.',
+          error: 'Access key is not configured. Add your key in Settings to continue.',
           code: 'MISSING_API_KEY',
         },
         { status: 400 }
@@ -444,9 +521,8 @@ export async function POST(req: NextRequest) {
       ];
     };
 
-    const candidateModels = body.model?.trim()
-      ? [body.model.trim(), ...DEFAULT_MODELS.filter((m) => m !== body.model?.trim())]
-      : DEFAULT_MODELS;
+    const selectedTier = resolveModelTier(body.model);
+    const candidateModels = selectedTier.models;
 
     if (body.stream) {
       const encoder = new TextEncoder();
@@ -495,11 +571,11 @@ export async function POST(req: NextRequest) {
 
             const userParts = buildUserParts(uploadedUserImages);
 
+            emitDecision('Selected model', selectedTier.label);
             let lastError: unknown = null;
 
             for (let i = 0; i < candidateModels.length; i++) {
               const modelName = candidateModels[i];
-              emitDecision('Querying model', modelName);
 
               try {
                 const model = genAI.getGenerativeModel({
@@ -600,7 +676,7 @@ export async function POST(req: NextRequest) {
                 emit({
                   type: 'done',
                   text: fullText,
-                  model: modelName,
+                  model: selectedTier.label,
                   requestedStack: stack,
                   generatedImageLinks:
                     resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
@@ -610,21 +686,21 @@ export async function POST(req: NextRequest) {
               } catch (err: unknown) {
                 lastError = err;
                 if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
-                  emitDecision('Model unavailable, trying fallback', candidateModels[i + 1]);
+                  emitDecision('Adjusting capacity', selectedTier.label);
                   continue;
                 }
                 throw err;
               }
             }
 
-            throw lastError || new Error('All configured Gemini models failed.');
+            throw lastError || new Error('All configured models failed.');
           } catch (error: unknown) {
-            console.error('Error in Gemini streaming API call:', error);
-            const { message, isAuthError } = classifyError(error);
+            console.error('Assistant streaming error:', error);
+            const { message, code } = classifyError(error);
             emit({
               type: 'error',
               error: message,
-              code: isAuthError ? 'INVALID_API_KEY' : 'AI_ERROR',
+              code,
             });
             controller.close();
           }
@@ -690,7 +766,7 @@ export async function POST(req: NextRequest) {
 
         return NextResponse.json({
           text: fullText,
-          model: modelName,
+          model: selectedTier.label,
           requestedStack: stack,
           uploadedImages: uploadedUserImages,
           generatedImageLinks: resolvedImgResult.hostedLinks,
@@ -704,17 +780,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    throw lastError || new Error('All configured Gemini models failed.');
+    throw lastError || new Error('All configured models failed.');
   } catch (error: unknown) {
-    console.error('Error in Gemini API call:', error);
-    const { message, isAuthError } = classifyError(error);
+    console.error('Assistant API error:', error);
+    const { message, code, status } = classifyError(error);
 
     return NextResponse.json(
       {
         error: message,
-        code: isAuthError ? 'INVALID_API_KEY' : 'AI_ERROR',
+        code,
       },
-      { status: isAuthError ? 401 : 500 }
+      { status }
     );
   }
 }
