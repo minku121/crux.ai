@@ -1,10 +1,9 @@
 "use client"
 
 import type React from "react"
-import {motion} from 'framer-motion'
+import Link from "next/link"
 import { useState } from "react"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
@@ -14,25 +13,20 @@ import {
   GitBranch,
   FolderPlus,
   ArrowRight,
-  Zap,
-  User,
-  LogOut,
+  Layers,
   Loader2,
   FileText,
   AlertCircle,
   CheckCircle,
-  HardDrive,
 } from "lucide-react"
 import { useRouter } from "next/navigation"
 import { ThemeToggle } from "@/components/theme-toggle"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Progress } from "@/components/ui/progress"
 
-
-
 export default function GetStartedPage() {
-  const [selectedOption, setSelectedOption] = useState<string | null>(null)
+  const [selectedOption, setSelectedOption] = useState<string>("upload")
+  const [selectedTemplate, setSelectedTemplate] = useState<string | null>(null)
   const [gitUrl, setGitUrl] = useState("")
   const [projectName, setProjectName] = useState("")
   const [projectDescription, setProjectDescription] = useState("")
@@ -53,31 +47,27 @@ export default function GetStartedPage() {
   const options = [
     {
       id: "upload",
-      icon: <Upload className="h-8 w-8" />,
+      icon: <Upload className="h-4 w-4" />,
       title: "Upload Folder",
-      description: "Upload an existing project folder from your computer",
-      action: "Upload Files",
-    },
-    {
-      id: "git",
-      icon: <GitBranch className="h-8 w-8" />,
-      title: "Clone Repository",
-      description: "Clone a Git repository from GitHub, GitLab, or other providers",
-      action: "Clone Repository",
+      description: "Import a directory from your computer",
     },
     {
       id: "template",
-      icon: <Zap className="h-8 w-8" />,
-      title: "Use Template",
-      description: "Start with a pre-built template for React, Vue, Node.js, and more",
-      action: "Browse Templates",
+      icon: <Layers className="h-4 w-4" />,
+      title: "Starter Stack",
+      description: "Begin with a preset project stack",
+    },
+    {
+      id: "git",
+      icon: <GitBranch className="h-4 w-4" />,
+      title: "Clone Git URL",
+      description: "Initialize from a repository link",
     },
     {
       id: "blank",
-      icon: <FolderPlus className="h-8 w-8" />,
-      title: "Blank Project",
-      description: "Start with an empty project and build from scratch",
-      action: "Create Project",
+      icon: <FolderPlus className="h-4 w-4" />,
+      title: "Blank Workspace",
+      description: "Start empty and add files manually",
     },
   ]
 
@@ -650,281 +640,271 @@ export default function GetStartedPage() {
     return languageMap[ext || ""] || "typescript"
   }
 
+  const activeOption = options.find((opt) => opt.id === selectedOption) || options[0]
+
   return (
-    <div className="min-h-screen bg-background">
-       
-      <motion.header 
-        className="border-b border-border/50 bg-background/80 backdrop-blur-sm fixed top-0 left-0 right-0 z-50"
-        initial={{ y: -100, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ type: "spring", stiffness: 300, damping: 30 }}
-      >
-        <div className="container mx-auto px-4 h-16 flex items-center justify-between">
-          <motion.div 
-            className="flex items-center gap-2"
-            whileHover={{ scale: 1.05 }}
-            whileTap={{ scale: 0.95 }}
-          >
-            <motion.div 
-              className="w-8 h-8 bg-primary rounded-lg flex items-center justify-center"
-              whileHover={{ rotate: 5 }}
-            >
-              <Code2 className="h-5 w-5 text-primary-foreground" />
-            </motion.div>
-            <motion.span 
-              className="text-xl font-bold"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              transition={{ delay: 0.2 }}
-            >
-              Crux.ai
-            </motion.span>
-          </motion.div>
-
-          <motion.div 
-            className="flex items-center gap-3"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.3 }}
-          >
-            <ThemeToggle />
-            <Button size="sm" onClick={() => router.push("/ide")}>
-              Open IDE
-              <ArrowRight className="ml-1.5 h-4 w-4" />
-            </Button>
-          </motion.div>
-        </div>
-      </motion.header>
-      <div className="h-16"></div> {/* Spacer for fixed header */}
-
-      {/* Main Content */}
-      <div className="container mx-auto px-4 py-12 max-w-4xl">
-        <div className="text-center mb-12">
-          <h1 className="text-3xl md:text-4xl font-bold mb-4">Let's Get You Started</h1>
-          <p className="text-xl text-muted-foreground">Choose how you'd like to begin your coding journey</p>
-        </div>
-
-        {!selectedOption ? (
-          <div className="grid md:grid-cols-2 gap-6">
-            {options.map((option) => (
-              <Card
-                key={option.id}
-                className="cursor-pointer transition-all duration-300 hover:shadow-lg hover:-translate-y-1 hover:border-primary/50"
-                onClick={() => handleOptionSelect(option.id)}
-              >
-                <CardHeader className="text-center">
-                  <div className="w-16 h-16 mx-auto mb-4 bg-primary/10 rounded-full flex items-center justify-center text-primary">
-                    {option.icon}
-                  </div>
-                  <CardTitle className="text-xl">{option.title}</CardTitle>
-                  <CardDescription className="text-base">{option.description}</CardDescription>
-                </CardHeader>
-                <CardContent className="text-center">
-                  <Button className="w-full">
-                    {option.action}
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </CardContent>
-              </Card>
-            ))}
+    <div className="min-h-screen bg-background text-foreground flex flex-col">
+      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/90 backdrop-blur-sm">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-4">
+            <Link href="/" className="flex items-center gap-2 font-semibold tracking-tight text-sm">
+              <span className="w-6 h-6 rounded-md bg-foreground text-background flex items-center justify-center">
+                <Code2 className="h-3.5 w-3.5" />
+              </span>
+              <span>crux.ai</span>
+            </Link>
+            <span className="text-border">/</span>
+            <span className="text-xs font-mono text-muted-foreground">new-workspace</span>
           </div>
-        ) : (
-          <Card className="max-w-2xl mx-auto">
-            <CardHeader>
-              <div className="flex items-center gap-3">
-                <Button variant="ghost" size="sm" onClick={() => setSelectedOption(null)}>
-                  ← Back
-                </Button>
-                <div>
-                  <CardTitle className="text-xl">{options.find((opt) => opt.id === selectedOption)?.title}</CardTitle>
-                  <CardDescription>{options.find((opt) => opt.id === selectedOption)?.description}</CardDescription>
-                </div>
-              </div>
-            </CardHeader>
 
-            <CardContent className="space-y-6">
-              {selectedOption === "upload" && (
-                <div className="space-y-4">
-                  {uploadError && (
-                    <Alert variant="destructive">
-                      <AlertCircle className="h-4 w-4" />
-                      <AlertDescription>{uploadError}</AlertDescription>
-                    </Alert>
-                  )}
+          <div className="flex items-center gap-2">
+            <ThemeToggle />
+            <Button size="sm" className="h-8 text-xs px-3.5" onClick={() => router.push("/ide")}>
+              Open IDE
+              <ArrowRight className="ml-1.5 h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      </header>
 
-                  <div className="border-2 border-dashed border-border rounded-lg p-8 text-center">
-                    <Upload className="h-12 w-12 mx-auto mb-4 text-muted-foreground" />
-                    <p className="text-lg font-medium mb-2">Drop your project folder here</p>
-                    <p className="text-muted-foreground mb-2">or click to browse files</p>
-                    <p className="text-xs text-muted-foreground mb-4">
-                      <HardDrive className="inline h-3 w-3 mr-1" />
-                      Folder contents will be uploaded to root level • Smart compression • Auto-skip build folders
-                    </p>
-                    <input
-                      type="file"
-                      multiple
-                      {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
-                      onChange={handleFileUpload}
-                      className="hidden"
-                      id="folder-upload"
-                      disabled={isProcessingFiles}
-                    />
-                    <label htmlFor="folder-upload">
-                      <Button asChild disabled={isProcessingFiles}>
-                        <span>
-                          {isProcessingFiles ? (
-                            <>
-                              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                              Processing Files...
-                            </>
-                          ) : (
-                            "Choose Folder"
-                          )}
-                        </span>
-                      </Button>
-                    </label>
-                  </div>
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 md:py-14">
+        <div className="mb-8">
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight mb-2">Open a workspace</h1>
+          <p className="text-sm text-muted-foreground">
+            Import a local folder into browser storage or launch straight into the editor.
+          </p>
+        </div>
 
-                  {isProcessingFiles && (
-                    <div className="space-y-3">
-                      <div className="flex items-center justify-between text-sm">
-                        <span>Processing files...</span>
-                        <span>{Math.round(uploadProgress)}%</span>
-                      </div>
-                      <Progress value={uploadProgress} className="w-full" />
-                      <div className="grid grid-cols-2 gap-4 text-xs text-muted-foreground">
-                        <div>
-                          <div>
-                            Files: {processingStats.processedFiles} / {processingStats.totalFiles}
-                          </div>
-                          <div>Skipped: {processingStats.skippedFiles}</div>
-                        </div>
-                        <div>
-                          <div>
-                            Size: {formatFileSize(processingStats.processedSize)} /{" "}
-                            {formatFileSize(processingStats.totalSize)}
-                          </div>
-                        </div>
-                      </div>
+        <div className="grid md:grid-cols-[240px_1fr] border border-border/70 rounded-xl overflow-hidden bg-background">
+          {/* Source Sidebar */}
+          <nav className="border-b md:border-b-0 md:border-r border-border/60 bg-muted/20 p-2 flex md:flex-col gap-1 overflow-x-auto">
+            {options.map((option) => {
+              const active = selectedOption === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => handleOptionSelect(option.id)}
+                  className={`flex items-start gap-2.5 text-left px-3 py-2.5 rounded-lg transition-colors shrink-0 md:shrink ${
+                    active
+                      ? "bg-background text-foreground border border-border/60 shadow-sm"
+                      : "text-muted-foreground hover:text-foreground hover:bg-muted/40 border border-transparent"
+                  }`}
+                >
+                  <span className="mt-0.5 shrink-0">{option.icon}</span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium leading-tight">{option.title}</div>
+                    <div className="text-[11px] text-muted-foreground mt-0.5 hidden md:block">
+                      {option.description}
                     </div>
-                  )}
+                  </div>
+                </button>
+              )
+            })}
+          </nav>
 
-                  {Object.keys(uploadedFiles).length > 0 && !isProcessingFiles && (
-                    <div className="bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4">
-                      <div className="flex items-center gap-2 mb-2">
-                        <CheckCircle className="h-4 w-4 text-green-600" />
-                        <h4 className="font-medium text-green-800 dark:text-green-200">
-                          Project Ready! ({Object.keys(uploadedFiles).length} files)
-                        </h4>
-                      </div>
-                      <div className="text-sm text-green-700 dark:text-green-300 mb-3">
-                        Total size: {formatFileSize(processingStats.totalSize)} • Processed:{" "}
-                        {processingStats.processedFiles} files • Skipped: {processingStats.skippedFiles} files
-                      </div>
-                      <div className="max-h-32 overflow-y-auto space-y-1">
-                        {Object.keys(uploadedFiles)
-                          .slice(0, 10)
-                          .map((path) => (
-                            <div
-                              key={path}
-                              className="text-xs text-green-600 dark:text-green-400 flex items-center gap-2"
-                            >
-                              <FileText className="h-3 w-3" />
-                              {path}
-                            </div>
-                          ))}
-                        {Object.keys(uploadedFiles).length > 10 && (
-                          <div className="text-xs text-green-600 dark:text-green-400">
-                            ... and {Object.keys(uploadedFiles).length - 10} more files
-                          </div>
+          {/* Detail Pane */}
+          <div className="p-6 md:p-8">
+            <div className="pb-5 mb-6 border-b border-border/50">
+              <h2 className="text-base font-medium">{activeOption.title}</h2>
+              <p className="text-xs text-muted-foreground mt-1">{activeOption.description}</p>
+            </div>
+
+            {selectedOption === "upload" && (
+              <div className="space-y-5">
+                {uploadError && (
+                  <Alert variant="destructive">
+                    <AlertCircle className="h-4 w-4" />
+                    <AlertDescription>{uploadError}</AlertDescription>
+                  </Alert>
+                )}
+
+                <div className="border border-dashed border-border rounded-lg p-8 text-center bg-muted/10">
+                  <Upload className="h-6 w-6 mx-auto mb-3 text-muted-foreground" />
+                  <p className="text-sm font-medium mb-1">Select a local project directory</p>
+                  <p className="text-xs text-muted-foreground mb-5">
+                    Skips node_modules, .git, dist, and build directories automatically.
+                  </p>
+                  <input
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
+                    onChange={handleFileUpload}
+                    className="hidden"
+                    id="folder-upload"
+                    disabled={isProcessingFiles}
+                  />
+                  <label htmlFor="folder-upload">
+                    <Button asChild size="sm" disabled={isProcessingFiles}>
+                      <span className="cursor-pointer">
+                        {isProcessingFiles ? (
+                          <>
+                            <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                            Processing...
+                          </>
+                        ) : (
+                          "Choose Folder"
                         )}
-                      </div>
+                      </span>
+                    </Button>
+                  </label>
+                </div>
+
+                {isProcessingFiles && (
+                  <div className="space-y-2.5 border border-border/60 rounded-lg p-4">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span>Reading files</span>
+                      <span>{Math.round(uploadProgress)}%</span>
                     </div>
-                  )}
-                </div>
-              )}
-
-              {selectedOption === "git" && (
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <Label htmlFor="git-url">Repository URL</Label>
-                    <Input
-                      id="git-url"
-                      placeholder="https://github.com/username/repository.git"
-                      value={gitUrl}
-                      onChange={(e) => setGitUrl(e.target.value)}
-                    />
+                    <Progress value={uploadProgress} className="w-full h-1.5" />
+                    <div className="flex flex-wrap gap-4 text-[11px] font-mono text-muted-foreground">
+                      <span>
+                        {processingStats.processedFiles}/{processingStats.totalFiles} files
+                      </span>
+                      <span>skipped: {processingStats.skippedFiles}</span>
+                      <span>
+                        {formatFileSize(processingStats.processedSize)} / {formatFileSize(processingStats.totalSize)}
+                      </span>
+                    </div>
                   </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="project-name">Project Name</Label>
-                    <Input
-                      id="project-name"
-                      placeholder="my-awesome-project"
-                      value={projectName}
-                      onChange={(e) => setProjectName(e.target.value)}
-                    />
-                  </div>
-                  <Button className="w-full" onClick={handleProceed}>
-                    <GitBranch className="mr-2 h-4 w-4" />
-                    Clone Repository
-                  </Button>
-                </div>
-              )}
+                )}
 
-              {selectedOption === "template" && (
-                <div className="space-y-4">
-                  <div className="grid gap-3">
-                    {templates.map((template, index) => (
-                      <div
-                        key={index}
-                        className="flex items-center justify-between p-3 border border-border rounded-lg hover:bg-accent/50 cursor-pointer"
-                        onClick={() => setProjectName(template.name.toLowerCase().replace(/\s+/g, "-"))}
+                {Object.keys(uploadedFiles).length > 0 && !isProcessingFiles && (
+                  <div className="border border-emerald-500/30 bg-emerald-500/5 rounded-lg p-4">
+                    <div className="flex items-center gap-2 mb-1.5">
+                      <CheckCircle className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      <h4 className="text-sm font-medium">
+                        {Object.keys(uploadedFiles).length} files ready — opening IDE
+                      </h4>
+                    </div>
+                    <div className="text-xs font-mono text-muted-foreground mb-3">
+                      {formatFileSize(processingStats.totalSize)} · {processingStats.processedFiles} kept ·{" "}
+                      {processingStats.skippedFiles} skipped
+                    </div>
+                    <div className="max-h-32 overflow-y-auto space-y-1">
+                      {Object.keys(uploadedFiles)
+                        .slice(0, 10)
+                        .map((path) => (
+                          <div key={path} className="text-xs font-mono text-muted-foreground flex items-center gap-2">
+                            <FileText className="h-3 w-3 shrink-0" />
+                            <span className="truncate">{path}</span>
+                          </div>
+                        ))}
+                      {Object.keys(uploadedFiles).length > 10 && (
+                        <div className="text-xs font-mono text-muted-foreground">
+                          +{Object.keys(uploadedFiles).length - 10} more files
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {selectedOption === "git" && (
+              <div className="space-y-4 max-w-md">
+                <div className="space-y-1.5">
+                  <Label htmlFor="git-url" className="text-xs">
+                    Repository URL
+                  </Label>
+                  <Input
+                    id="git-url"
+                    placeholder="https://github.com/username/repository.git"
+                    value={gitUrl}
+                    onChange={(e) => setGitUrl(e.target.value)}
+                    className="h-9 text-sm font-mono"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="project-name" className="text-xs">
+                    Workspace Name
+                  </Label>
+                  <Input
+                    id="project-name"
+                    placeholder="my-project"
+                    value={projectName}
+                    onChange={(e) => setProjectName(e.target.value)}
+                    className="h-9 text-sm"
+                  />
+                </div>
+                <Button size="sm" onClick={handleProceed}>
+                  <GitBranch className="mr-2 h-3.5 w-3.5" />
+                  Continue to IDE
+                </Button>
+              </div>
+            )}
+
+            {selectedOption === "template" && (
+              <div className="space-y-4">
+                <div className="border border-border/60 rounded-lg divide-y divide-border/50 overflow-hidden">
+                  {templates.map((template) => {
+                    const slug = template.name.toLowerCase().replace(/\s+/g, "-")
+                    const isSelected = selectedTemplate === slug
+                    return (
+                      <button
+                        key={template.name}
+                        type="button"
+                        className={`w-full flex items-center justify-between px-4 py-3 text-left transition-colors ${
+                          isSelected ? "bg-muted/60" : "hover:bg-muted/30"
+                        }`}
+                        onClick={() => {
+                          setSelectedTemplate(slug)
+                          setProjectName(slug)
+                        }}
                       >
                         <div>
-                          <p className="font-medium">{template.name}</p>
-                          <p className="text-sm text-muted-foreground">{template.description}</p>
+                          <div className="text-sm font-medium">{template.name}</div>
+                          <div className="text-xs text-muted-foreground">{template.description}</div>
                         </div>
-                        <ArrowRight className="h-4 w-4 text-muted-foreground" />
-                      </div>
-                    ))}
-                  </div>
-                  <Button className="w-full" onClick={handleProceed}>
-                    <Zap className="mr-2 h-4 w-4" />
-                    Create from Template
-                  </Button>
+                        <span className="text-xs font-mono text-muted-foreground">
+                          {isSelected ? "selected" : "select"}
+                        </span>
+                      </button>
+                    )
+                  })}
                 </div>
-              )}
+                <Button size="sm" onClick={handleProceed}>
+                  Open in IDE
+                  <ArrowRight className="ml-2 h-3.5 w-3.5" />
+                </Button>
+              </div>
+            )}
 
-              {selectedOption === "blank" && (
-                <div className="space-y-4">
-                  <div className="space-y-2">
-                    <Label htmlFor="blank-project-name">Project Name</Label>
-                    <Input
-                      id="blank-project-name"
-                      placeholder="my-new-project"
-                      value={projectName}
-                      onChange={(e) => setProjectName(e.target.value)}
-                    />
-                  </div>
-                  <div className="space-y-2">
-                    <Label htmlFor="project-description">Description (Optional)</Label>
-                    <Textarea
-                      id="project-description"
-                      placeholder="Describe your project..."
-                      value={projectDescription}
-                      onChange={(e) => setProjectDescription(e.target.value)}
-                    />
-                  </div>
-                  <Button className="w-full" onClick={handleProceed}>
-                    <FolderPlus className="mr-2 h-4 w-4" />
-                    Create Blank Project
-                  </Button>
+            {selectedOption === "blank" && (
+              <div className="space-y-4 max-w-md">
+                <div className="space-y-1.5">
+                  <Label htmlFor="blank-project-name" className="text-xs">
+                    Project Name
+                  </Label>
+                  <Input
+                    id="blank-project-name"
+                    placeholder="untitled-project"
+                    value={projectName}
+                    onChange={(e) => setProjectName(e.target.value)}
+                    className="h-9 text-sm"
+                  />
                 </div>
-              )}
-            </CardContent>
-          </Card>
-        )}
-      </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="project-description" className="text-xs">
+                    Notes (Optional)
+                  </Label>
+                  <Textarea
+                    id="project-description"
+                    placeholder="What are you building?"
+                    value={projectDescription}
+                    onChange={(e) => setProjectDescription(e.target.value)}
+                    className="text-sm min-h-[90px]"
+                  />
+                </div>
+                <Button size="sm" onClick={handleProceed}>
+                  <FolderPlus className="mr-2 h-3.5 w-3.5" />
+                  Open Blank Workspace
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      </main>
     </div>
   )
 }

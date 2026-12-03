@@ -1,6 +1,6 @@
 import { BASE_PROMPT, CONTINUE_PROMPT, getSystemPrompt } from '@/prompts/system-prompt';
 import { NextRequest, NextResponse } from 'next/server';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenerativeAI, type Part } from '@google/generative-ai';
 import type { TechStack } from '@/lib/parse-artifact';
 
 interface ChatHistoryItem {
@@ -8,13 +8,56 @@ interface ChatHistoryItem {
   content: string;
 }
 
+interface ImageAttachment {
+  name?: string;
+  mimeType: string;
+  data: string;
+}
+
 interface RequestBody {
   prompt?: string;
+  images?: ImageAttachment[];
   history?: ChatHistoryItem[];
   currentFiles?: Record<string, { content: string; language?: string }>;
   stack?: TechStack;
   apiKey?: string;
   model?: string;
+  stream?: boolean;
+}
+
+type StreamEvent =
+  | { type: 'decision'; id: string; label: string; detail?: string }
+  | { type: 'progress'; chars: number }
+  | { type: 'done'; text: string; model: string; requestedStack: TechStack }
+  | { type: 'error'; error: string; code?: string };
+
+function isFallbackEligibleError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('404') ||
+    msg.includes('503') ||
+    msg.includes('not found') ||
+    msg.includes('not supported') ||
+    msg.includes('no longer available') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded')
+  );
+}
+
+function classifyError(error: unknown): { message: string; isAuthError: boolean } {
+  const rawMessage = error instanceof Error ? error.message : 'Failed to process AI request.';
+  const isAuthError =
+    rawMessage.includes('API_KEY_INVALID') ||
+    rawMessage.includes('API key not valid') ||
+    rawMessage.includes('401') ||
+    rawMessage.includes('403');
+  return {
+    message: isAuthError
+      ? 'Invalid Gemini API key. Please check your GEMINI_API_KEY or update it in AI settings.'
+      : rawMessage,
+    isAuthError,
+  };
 }
 
 const DEFAULT_MODELS = [
@@ -146,11 +189,19 @@ function normalizeHistory(history: ChatHistoryItem[] = []) {
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json()) as RequestBody;
-    const prompt = body.prompt?.trim();
+    const prompt = body.prompt?.trim() || '';
     const stack: TechStack = body.stack || 'auto';
+    const validImages = (Array.isArray(body.images) ? body.images : [])
+      .slice(0, 4)
+      .map((img) => ({
+        name: img?.name,
+        mimeType: typeof img?.mimeType === 'string' && img.mimeType.startsWith('image/') ? img.mimeType : 'image/png',
+        data: typeof img?.data === 'string' ? img.data.replace(/^data:[^;]+;base64,/, '').trim() : '',
+      }))
+      .filter((img) => img.data.length > 0);
 
-    if (!prompt) {
-      return NextResponse.json({ error: 'Prompt is required.' }, { status: 400 });
+    if (!prompt && validImages.length === 0) {
+      return NextResponse.json({ error: 'Prompt or image is required.' }, { status: 400 });
     }
 
     const resolvedApiKey = process.env.GEMINI_API_KEY?.trim() || body.apiKey?.trim() || '';
@@ -169,11 +220,188 @@ export async function POST(req: NextRequest) {
     const systemInstruction = buildSystemInstruction(stack);
     const formattedHistory = normalizeHistory(body.history);
     const filesContext = buildFilesContext(body.currentFiles);
-    const userMessage = `${filesContext}Requested stack mode: ${stack}\nUser request: ${prompt}`;
+    const effectivePrompt =
+      prompt ||
+      'Implement or replicate the UI, layout, typography, color palette, and interactive behavior shown in the attached reference image(s).';
+    const imageInstruction =
+      validImages.length > 0
+        ? `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully and build matching code.`
+        : '';
+    const userText = `${filesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+    const userParts: Array<string | Part> = [
+      userText,
+      ...validImages.map((img) => ({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data,
+        },
+      })),
+    ];
 
     const candidateModels = body.model?.trim()
       ? [body.model.trim(), ...DEFAULT_MODELS.filter((m) => m !== body.model?.trim())]
       : DEFAULT_MODELS;
+
+    if (body.stream) {
+      const encoder = new TextEncoder();
+      const workspaceFileCount = body.currentFiles
+        ? Object.keys(body.currentFiles).filter(
+            (p) => !p.endsWith('/.folder') && !p.startsWith('__') && !p.includes('node_modules/')
+          ).length
+        : 0;
+
+      const readable = new ReadableStream({
+        async start(controller) {
+          const emit = (event: StreamEvent) => {
+            controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+          };
+
+          let decisionSeq = 0;
+          const emitDecision = (label: string, detail?: string) => {
+            decisionSeq += 1;
+            emit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
+          };
+
+          try {
+            const contextParts = [
+              workspaceFileCount > 0 ? `${workspaceFileCount} files` : 'blank workspace',
+              validImages.length > 0 ? `${validImages.length} image${validImages.length === 1 ? '' : 's'}` : null,
+              `mode ${stack}`,
+            ].filter(Boolean);
+            emitDecision('Prepared workspace context', contextParts.join(' · '));
+
+            let lastError: unknown = null;
+
+            for (let i = 0; i < candidateModels.length; i++) {
+              const modelName = candidateModels[i];
+              emitDecision('Querying model', modelName);
+
+              try {
+                const model = genAI.getGenerativeModel({
+                  model: modelName,
+                  systemInstruction,
+                });
+
+                const chat = model.startChat({
+                  history: formattedHistory,
+                });
+
+                let fullText = '';
+                let detectedArtifact = false;
+                const seenFiles = new Set<string>();
+                let seenShellCommands = 0;
+                let lastProgressEmit = 0;
+
+                const scanDecisions = () => {
+                  if (!detectedArtifact) {
+                    const artifactMatch = fullText.match(/<boltArtifact\b([^>]*)>/i);
+                    if (artifactMatch) {
+                      detectedArtifact = true;
+                      const attrs = artifactMatch[1];
+                      const stackMatch = attrs.match(/stack=["']([^"']+)["']/i);
+                      const titleMatch = attrs.match(/title=["']([^"']+)["']/i);
+                      emitDecision(
+                        stackMatch ? `Selected stack: ${stackMatch[1]}` : 'Structuring workspace update',
+                        titleMatch?.[1]
+                      );
+                    }
+                  }
+
+                  const fileRegex = /<boltAction\b[^>]*type=["']file["'][^>]*>/gi;
+                  let match: RegExpExecArray | null;
+                  while ((match = fileRegex.exec(fullText)) !== null) {
+                    const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
+                    const filePath = pathMatch?.[1];
+                    if (filePath && !seenFiles.has(filePath)) {
+                      seenFiles.add(filePath);
+                      emitDecision(`Writing ${filePath}`);
+                    }
+                  }
+
+                  const shellMatches = fullText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
+                  if (shellMatches && shellMatches.length > seenShellCommands) {
+                    for (let s = seenShellCommands; s < shellMatches.length; s++) {
+                      const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
+                      if (cmd) {
+                        emitDecision('Queued shell command', cmd);
+                      }
+                    }
+                    seenShellCommands = shellMatches.length;
+                  }
+                };
+
+                const consumeStream = async (messageInput: string | Array<string | Part>) => {
+                  const streamResult = await chat.sendMessageStream(messageInput);
+                  for await (const chunk of streamResult.stream) {
+                    const chunkText = chunk.text();
+                    if (!chunkText) continue;
+                    fullText += chunkText;
+                    scanDecisions();
+                    const now = Date.now();
+                    if (now - lastProgressEmit >= 120) {
+                      lastProgressEmit = now;
+                      emit({ type: 'progress', chars: fullText.length });
+                    }
+                  }
+                  emit({ type: 'progress', chars: fullText.length });
+                  return await streamResult.response;
+                };
+
+                let response = await consumeStream(userParts);
+                let continues = 0;
+                const maxContinues = 3;
+
+                while (
+                  continues < maxContinues &&
+                  (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
+                    (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
+                ) {
+                  emitDecision('Continuing output', `pass ${continues + 2}`);
+                  const prevLen = fullText.length;
+                  response = await consumeStream(CONTINUE_PROMPT);
+                  if (fullText.length === prevLen) break;
+                  continues++;
+                }
+
+                emit({
+                  type: 'done',
+                  text: fullText,
+                  model: modelName,
+                  requestedStack: stack,
+                });
+                controller.close();
+                return;
+              } catch (err: unknown) {
+                lastError = err;
+                if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
+                  emitDecision('Model unavailable, trying fallback', candidateModels[i + 1]);
+                  continue;
+                }
+                throw err;
+              }
+            }
+
+            throw lastError || new Error('All configured Gemini models failed.');
+          } catch (error: unknown) {
+            console.error('Error in Gemini streaming API call:', error);
+            const { message, isAuthError } = classifyError(error);
+            emit({
+              type: 'error',
+              error: message,
+              code: isAuthError ? 'INVALID_API_KEY' : 'AI_ERROR',
+            });
+            controller.close();
+          }
+        },
+      });
+
+      return new Response(readable, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        },
+      });
+    }
 
     let lastError: unknown = null;
 
@@ -188,7 +416,7 @@ export async function POST(req: NextRequest) {
           history: formattedHistory,
         });
 
-        let result = await chat.sendMessage(userMessage);
+        let result = await chat.sendMessage(userParts);
         let response = result.response;
         let text = response.text();
         let fullText = text;
@@ -215,17 +443,7 @@ export async function POST(req: NextRequest) {
         });
       } catch (err: unknown) {
         lastError = err;
-        const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-        if (
-          msg.includes('404') ||
-          msg.includes('503') ||
-          msg.includes('not found') ||
-          msg.includes('not supported') ||
-          msg.includes('no longer available') ||
-          msg.includes('unavailable') ||
-          msg.includes('high demand') ||
-          msg.includes('overloaded')
-        ) {
+        if (isFallbackEligibleError(err)) {
           continue;
         }
         throw err;
@@ -235,19 +453,11 @@ export async function POST(req: NextRequest) {
     throw lastError || new Error('All configured Gemini models failed.');
   } catch (error: unknown) {
     console.error('Error in Gemini API call:', error);
-    const message = error instanceof Error ? error.message : 'Failed to process AI request.';
-
-    const isAuthError =
-      message.includes('API_KEY_INVALID') ||
-      message.includes('API key not valid') ||
-      message.includes('401') ||
-      message.includes('403');
+    const { message, isAuthError } = classifyError(error);
 
     return NextResponse.json(
       {
-        error: isAuthError
-          ? 'Invalid Gemini API key. Please check your GEMINI_API_KEY or update it in AI settings.'
-          : message,
+        error: message,
         code: isAuthError ? 'INVALID_API_KEY' : 'AI_ERROR',
       },
       { status: isAuthError ? 401 : 500 }

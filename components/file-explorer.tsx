@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useState, type ReactElement } from "react"
 import * as ReactDOM from "react-dom/client"
 import {
   ChevronDown,
@@ -87,7 +87,7 @@ export function FileExplorer({
 
   const handleContextMenu = (e: React.MouseEvent, path: string, isFolder: boolean) => {
     e.preventDefault()
-    
+
     const menu = (
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -106,8 +106,8 @@ export function FileExplorer({
             <Edit2 className="mr-2 h-4 w-4" />
             Rename
           </DropdownMenuItem>
-          <DropdownMenuItem 
-            className="text-red-600" 
+          <DropdownMenuItem
+            className="text-red-600"
             onClick={() => isFolder ? setDeletingFolder(path) : onFileDelete(path)}
           >
             <Trash2 className="mr-2 h-4 w-4" />
@@ -116,7 +116,7 @@ export function FileExplorer({
         </DropdownMenuContent>
       </DropdownMenu>
     )
-    
+
     // Show context menu at cursor position
     const { clientX: x, clientY: y } = e
     const contextMenu = document.createElement('div')
@@ -125,17 +125,17 @@ export function FileExplorer({
     contextMenu.style.top = `${y}px`
     contextMenu.style.zIndex = '9999'
     document.body.appendChild(contextMenu)
-    
+
     // Render menu and remove after selection
     const root = ReactDOM.createRoot(contextMenu)
     root.render(menu)
-    
+
     const removeMenu = () => {
       root.unmount()
       document.body.removeChild(contextMenu)
       document.removeEventListener('click', removeMenu)
     }
-    
+
     document.addEventListener('click', removeMenu)
   }
 
@@ -304,13 +304,13 @@ export function FileExplorer({
   const fileTree = Object.keys(files).reduce((acc, path) => {
     // Process .folder placeholder files to create folder structure but don't show them as files
     const isPlaceholder = path.endsWith('/.folder');
-    
+
     const parts = path.split("/")
     let current = acc
 
     // For placeholder files, we want to create the folder structure but not add the .folder file itself
     const processDepth = parts.length - 1;
-    
+
     for (let i = 0; i < processDepth; i++) {
       const part = parts[i]
       if (!current[part]) {
@@ -323,13 +323,13 @@ export function FileExplorer({
     if (!isPlaceholder) {
       current[parts[parts.length - 1]] = null
     }
-    
+
     return acc
   }, {} as any)
 
   const renderTree = (tree: any, path = "", level = 0) => {
     const entries = Object.entries(tree)
-    const result: JSX.Element[] = []
+    const result: ReactElement[] = []
 
     entries.forEach(([name, children]) => {
       // Skip .folder placeholder files but keep processing
@@ -344,9 +344,8 @@ export function FileExplorer({
       result.push(
         <div key={fullPath}>
           <div
-            className={`flex items-center gap-2 px-2 py-1 text-sm cursor-pointer hover:bg-accent/50 rounded-sm transition-colors group ${
-              isActive ? "bg-accent text-accent-foreground" : ""
-            }`}
+            className={`flex items-center gap-2 px-2 py-1 text-sm cursor-pointer hover:bg-accent/50 rounded-sm transition-colors group ${isActive ? "bg-accent text-accent-foreground" : ""
+              }`}
             style={{ paddingLeft: `${level * 12 + 8}px` }}
           >
             {isFolder ? (
@@ -516,7 +515,7 @@ export function FileExplorer({
   }
 
   return (
-    <div className="h-full flex flex-col bg-background/50 backdrop-blur-sm border-r border-border/50">
+    <div className="h-full flex flex-col bg-background/50 backdrop-blur-sm">
       <div className="p-3 border-b border-border/50">
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-sm font-semibold">Explorer</h2>

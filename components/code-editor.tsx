@@ -85,30 +85,33 @@ export function CodeEditor({
     }
   };
 
-  const editorPane = !hasFiles ? (
-    <div className="h-full flex items-center justify-center bg-background/30 backdrop-blur-sm">
-      <div className="text-center text-muted-foreground max-w-sm px-4 space-y-2">
-        <Code className="h-12 w-12 mx-auto mb-2 opacity-40" />
-        <p className="font-medium text-foreground">Blank Project</p>
-        <p className="text-xs leading-relaxed">
-          Your workspace starts empty. Ask the AI Assistant to build something, create files in the Explorer, or open the Terminal below to run npm commands.
-        </p>
-      </div>
-    </div>
-  ) : activeFile && files[activeFile] ? (
-    <MonacoEditor
-      value={files[activeFile].content}
-      language={files[activeFile].language}
-      onChange={(value) => onFileChange(activeFile, value)}
-    />
-  ) : (
-    <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
-      Select a file from the Explorer to edit
+  const editorPane = (
+    <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background/80 overflow-hidden">
+      {!hasFiles ? (
+        <div className="h-full flex items-center justify-center bg-background/30">
+          <div className="text-center text-muted-foreground max-w-xs px-4 space-y-1.5">
+            <p className="text-xs font-mono uppercase tracking-wider text-foreground/80">Empty Workspace</p>
+            <p className="text-xs leading-relaxed">
+              Create a file in the Explorer, prompt the assistant, or open the terminal below.
+            </p>
+          </div>
+        </div>
+      ) : activeFile && files[activeFile] ? (
+        <MonacoEditor
+          value={files[activeFile].content}
+          language={files[activeFile].language}
+          onChange={(value) => onFileChange(activeFile, value)}
+        />
+      ) : (
+        <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
+          Select a file from the Explorer to edit
+        </div>
+      )}
     </div>
   );
 
   const previewPane = (
-    <div className="h-full flex flex-col">
+    <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background/80 overflow-hidden">
       <div className="h-8 border-b border-border/50 bg-background/40 px-2 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-1">
           <Button
@@ -171,7 +174,7 @@ export function CodeEditor({
       <ResizablePanel defaultSize={50} minSize={25}>
         {editorPane}
       </ResizablePanel>
-      <ResizableHandle withHandle />
+      <ResizableHandle withHandle className="w-1.5" />
       <ResizablePanel defaultSize={50} minSize={25}>
         {previewPane}
       </ResizablePanel>
@@ -183,7 +186,7 @@ export function CodeEditor({
       className={
         isFullscreen
           ? 'fixed inset-0 z-50 bg-background flex flex-col'
-          : 'h-full flex flex-col bg-background/30 backdrop-blur-sm'
+          : 'h-full flex flex-col'
       }
     >
       <div className="border-b border-border/50 bg-background/50 shrink-0">
@@ -251,52 +254,54 @@ export function CodeEditor({
         </div>
       </div>
 
-      {showTerminal ? (
-        <ResizablePanelGroup direction="vertical" className="flex-1 overflow-hidden">
-          <ResizablePanel defaultSize={72} minSize={30}>
-            {mainWorkspace}
-          </ResizablePanel>
-          <ResizableHandle withHandle />
-          <ResizablePanel defaultSize={28} minSize={15} maxSize={55}>
-            <div className="h-full flex flex-col border-t border-border/50">
-              <div className="h-7 bg-background/50 border-b border-border/50 flex items-center justify-between px-3 shrink-0">
-                <div className="flex items-center">
-                  <TerminalIcon className="h-3.5 w-3.5 mr-2" />
-                  <span className="text-xs font-medium">Terminal (WebContainer)</span>
+      <div className="flex-1 overflow-hidden p-1.5 bg-muted/20">
+        {showTerminal ? (
+          <ResizablePanelGroup direction="vertical" className="h-full">
+            <ResizablePanel defaultSize={72} minSize={30}>
+              {mainWorkspace}
+            </ResizablePanel>
+            <ResizableHandle withHandle className="data-[panel-group-direction=vertical]:h-1.5" />
+            <ResizablePanel defaultSize={28} minSize={15} maxSize={55}>
+              <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background/80 overflow-hidden">
+                <div className="h-7 bg-background/50 border-b border-border/50 flex items-center justify-between px-3 shrink-0">
+                  <div className="flex items-center">
+                    <TerminalIcon className="h-3.5 w-3.5 mr-2" />
+                    <span className="text-xs font-medium">Terminal (WebContainer)</span>
+                  </div>
+                  {shellCommands.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-5 px-2 text-[11px] gap-1"
+                      onClick={() => setManualRunBatchId((id) => Math.max(id, shellBatchId) + 1)}
+                      title={`Run: ${shellCommands.join(' && ')}`}
+                    >
+                      <Play className="h-2.5 w-2.5" />
+                      Run AI Commands
+                    </Button>
+                  )}
                 </div>
-                {shellCommands.length > 0 && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-5 px-2 text-[11px] gap-1"
-                    onClick={() => setManualRunBatchId((id) => Math.max(id, shellBatchId) + 1)}
-                    title={`Run: ${shellCommands.join(' && ')}`}
-                  >
-                    <Play className="h-2.5 w-2.5" />
-                    Run AI Commands
-                  </Button>
-                )}
+                <div className="flex-1 overflow-hidden">
+                  <Terminal
+                    files={files}
+                    webContainerLogs={webContainerLogs}
+                    autoCommands={shellCommands}
+                    autoCommandsBatch={manualRunBatchId}
+                    shouldAutoRun={manualRunBatchId > 0}
+                    onFileChange={onFileChange}
+                    onServerReady={(url) => {
+                      setExternalServerUrl(url);
+                      setPreviewEngine('webcontainer');
+                    }}
+                  />
+                </div>
               </div>
-              <div className="flex-1 overflow-hidden">
-                <Terminal
-                  files={files}
-                  webContainerLogs={webContainerLogs}
-                  autoCommands={shellCommands}
-                  autoCommandsBatch={manualRunBatchId}
-                  shouldAutoRun={manualRunBatchId > 0}
-                  onFileChange={onFileChange}
-                  onServerReady={(url) => {
-                    setExternalServerUrl(url);
-                    setPreviewEngine('webcontainer');
-                  }}
-                />
-              </div>
-            </div>
-          </ResizablePanel>
-        </ResizablePanelGroup>
-      ) : (
-        <div className="flex-1 overflow-hidden">{mainWorkspace}</div>
-      )}
+            </ResizablePanel>
+          </ResizablePanelGroup>
+        ) : (
+          <div className="h-full">{mainWorkspace}</div>
+        )}
+      </div>
     </div>
   );
 }

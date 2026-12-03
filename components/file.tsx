@@ -59,7 +59,7 @@ export function WebContainerPreview({ files, onStatusChange }: WebContainerPrevi
       updateStatus("booting");
       setLogs([]);
       setError(null);
-      addLog("🚀 Booting WebContainer...");
+      addLog("Booting WebContainer...");
 
       if (!webContainerRef.current) {
         if (!webContainerPromise) webContainerPromise = WebContainer.boot();
@@ -73,21 +73,21 @@ export function WebContainerPreview({ files, onStatusChange }: WebContainerPrevi
       const wc = webContainerRef.current;
       const fileTree = convertToFileTree(files);
       await wc.mount(fileTree);
-      addLog("📁 Files mounted");
+      addLog("Files mounted");
 
       updateStatus("installing");
-      addLog("📦 Installing dependencies...");
+      addLog("Installing dependencies...");
       const install = await wc.spawn("npm", ["install"]);
-      install.output.pipeTo(new WritableStream({ write: (data) => addLog(`📦 ${data}`) }));
+      install.output.pipeTo(new WritableStream({ write: (data) => addLog(data) }));
       if ((await install.exit) !== 0) throw new Error("npm install failed");
 
       updateStatus("running");
-      addLog("🚀 Starting Vite dev server...");
+      addLog("Starting Vite dev server...");
       processRef.current = await wc.spawn("npm", ["run", "dev", "--", "--host"]);
-      processRef.current.output.pipeTo(new WritableStream({ write: (data) => addLog(`📄 ${data}`) }));
+      processRef.current.output.pipeTo(new WritableStream({ write: (data) => addLog(data) }));
 
       wc.on("server-ready", (_port, serverUrl) => {
-        addLog(`✅ Server ready at ${serverUrl}`);
+        addLog(`Server ready at ${serverUrl}`);
         setUrl(serverUrl);
       });
 

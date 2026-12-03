@@ -5,7 +5,6 @@ import Link from 'next/link';
 import { FileExplorer } from '@/components/file-explorer';
 import { CodeEditor } from '@/components/code-editor';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { Download, Code2, Trash2 } from 'lucide-react';
 import { ThemeToggle } from '@/components/theme-toggle';
 import { AIChat } from '@/components/ai-chat';
@@ -261,29 +260,30 @@ export default function IDEPage() {
   };
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden bg-background">
-      <header className="h-12 px-4 border-b flex justify-between items-center bg-background/95 backdrop-blur-sm shrink-0">
-        <div className="flex items-center gap-3">
-          <Link href="/" className="flex items-center gap-2 hover:opacity-85 transition-opacity">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary">
-              <Code2 className="h-4 w-4 text-primary-foreground" />
+    <div className="flex flex-col h-screen overflow-hidden bg-muted/40 p-2 gap-2">
+      <header className="h-11 px-3.5 rounded-xl border border-border/60 flex justify-between items-center bg-background/95 backdrop-blur-sm shadow-sm shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Link href="/" className="flex items-center gap-2 hover:opacity-80 transition-opacity">
+            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-foreground text-background">
+              <Code2 className="h-3.5 w-3.5" />
             </div>
-            <span className="font-semibold text-sm">Crux.ai</span>
+            <span className="font-semibold tracking-tight text-sm">crux.ai</span>
           </Link>
-          <Badge variant="secondary" className="text-[11px]">
-            {workspaceStack ? STACK_LABELS[workspaceStack] : 'Blank Project'}
-          </Badge>
-          <Badge variant="outline" className="text-[10px] hidden sm:inline-flex items-center gap-1.5">
+          <span className="text-border select-none">/</span>
+          <span className="text-xs font-mono text-muted-foreground truncate">
+            {workspaceStack ? STACK_LABELS[workspaceStack] : 'blank'}
+          </span>
+          <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground ml-2 pl-2.5 border-l border-border/60">
             <span
               className={`w-1.5 h-1.5 rounded-full ${webcontainer
-                  ? 'bg-green-500'
-                  : webContainerLoading
-                    ? 'bg-yellow-500 animate-pulse'
-                    : 'bg-red-500'
+                ? 'bg-emerald-500'
+                : webContainerLoading
+                  ? 'bg-amber-500 animate-pulse'
+                  : 'bg-rose-500'
                 }`}
             />
-            {webcontainer ? 'Container Ready' : webContainerLoading ? 'Booting Container...' : 'Container Offline'}
-          </Badge>
+            {webcontainer ? 'container ready' : webContainerLoading ? 'booting container' : 'container offline'}
+          </span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -313,7 +313,12 @@ export default function IDEPage() {
       </header>
 
       <ResizablePanelGroup direction="horizontal" className="flex-1 overflow-hidden">
-        <ResizablePanel defaultSize={18} minSize={14} maxSize={28}>
+        <ResizablePanel
+          defaultSize={18}
+          minSize={14}
+          maxSize={28}
+          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+        >
           <FileExplorer
             files={files}
             activeFile={activeFile}
@@ -326,7 +331,11 @@ export default function IDEPage() {
           />
         </ResizablePanel>
         <ResizableHandle withHandle />
-        <ResizablePanel defaultSize={57} minSize={35}>
+        <ResizablePanel
+          defaultSize={57}
+          minSize={35}
+          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+        >
           <CodeEditor
             files={files}
             activeFile={activeFile}
@@ -340,7 +349,12 @@ export default function IDEPage() {
           />
         </ResizablePanel>
         <ResizableHandle withHandle />
-        <ResizablePanel defaultSize={25} minSize={20} maxSize={40}>
+        <ResizablePanel
+          defaultSize={25}
+          minSize={20}
+          maxSize={40}
+          className="rounded-xl border border-border/60 bg-background/95 shadow-sm overflow-hidden"
+        >
           <AIChat
             files={files}
             selectedStack={selectedStack}

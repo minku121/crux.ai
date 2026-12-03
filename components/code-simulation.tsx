@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, type ReactElement } from "react"
 import { Play, Pause } from "lucide-react"
 import { Button } from "@/components/ui/button"
 
@@ -651,7 +651,7 @@ export function CodeSimulation() {
           <h1 style="font-size: 32px; font-weight: 700; margin-bottom: 24px; text-shadow: 0 2px 4px rgba(0,0,0,0.3);">San Francisco</h1>
           <div style="background: rgba(255,255,255,0.2); padding: 32px; border-radius: 20px; backdrop-filter: blur(10px); box-shadow: 0 8px 32px rgba(0,0,0,0.1); max-width: 300px; margin: 0 auto;">
             <span style="font-size: 64px; font-weight: 300; display: block; margin-bottom: 8px;">72°F</span>
-            <p style="font-size: 20px; font-weight: 500; margin: 0; opacity: 0.9;">☀️ Sunny</p>
+            <p style="font-size: 20px; font-weight: 500; margin: 0; opacity: 0.9;">Sunny</p>
             <div style="margin-top: 20px; padding-top: 20px; border-top: 1px solid rgba(255,255,255,0.3);">
               <p style="margin: 0; opacity: 0.8; font-size: 16px;">Humidity: 65%</p>
             </div>
@@ -727,9 +727,9 @@ export function CodeSimulation() {
   }, [charIndex, currentStep, isPlaying])
 
   // Function to render code with syntax highlighting
-  const renderHighlightedCode = (code: string, tokens: CodeToken[]): JSX.Element => {
+  const renderHighlightedCode = (code: string, tokens: CodeToken[]): ReactElement => {
     let currentIndex = 0
-    const elements: JSX.Element[] = []
+    const elements: ReactElement[] = []
 
     tokens.forEach((token, tokenIndex) => {
       const tokenEnd = currentIndex + token.content.length
@@ -758,94 +758,83 @@ export function CodeSimulation() {
   const currentTokens = currentStep_data?.tokens || []
 
   return (
-    <div className="relative max-w-6xl mx-auto">
-      <div className="bg-card border border-border rounded-lg overflow-hidden shadow-2xl">
-        {/* Window Header */}
-        <div className="bg-muted/50 px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-3 h-3 rounded-full bg-red-500"></div>
-            <div className="w-3 h-3 rounded-full bg-yellow-500"></div>
-            <div className="w-3 h-3 rounded-full bg-green-500"></div>
-            <span className="ml-4 text-sm text-muted-foreground">
-              Crux.ai - {currentStep_data?.filename || "App.jsx"}
+    <div className="relative w-full">
+      <div className="bg-background border border-border/80 rounded-xl overflow-hidden shadow-sm">
+        {/* Workbench Bar */}
+        <div className="bg-muted/40 border-b border-border/60 px-4 py-2.5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="font-mono text-xs text-foreground font-medium truncate">
+              {currentStep_data?.filename || "App.jsx"}
+            </span>
+            <span className="hidden sm:inline text-xs text-muted-foreground">
+              {currentStep_data?.title || "React App"}
             </span>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs text-muted-foreground font-medium">{currentStep_data?.title || "React App"}</span>
-            <Button variant="ghost" size="sm" onClick={togglePlayPause} className="h-6 w-6 p-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground">
+              <span className={`w-1.5 h-1.5 rounded-full ${isPlaying ? "bg-emerald-500" : "bg-muted-foreground/50"}`} />
+              {isPlaying ? "typing" : "paused"}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={togglePlayPause}
+              className="h-7 px-2 text-xs font-mono text-muted-foreground hover:text-foreground"
+              aria-label={isPlaying ? "Pause preview" : "Play preview"}
+            >
               {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
             </Button>
           </div>
         </div>
 
-        {/* Main Content */}
-        <div className="grid md:grid-cols-2 min-h-[400px]">
+        {/* Split Editor + Preview */}
+        <div className="grid md:grid-cols-2 min-h-[380px]">
           {/* Code Editor Side */}
-          <div className="bg-[#1e1e1e] text-gray-300 p-4 font-mono text-sm overflow-auto">
-            <div className="flex items-center gap-2 mb-3 text-xs text-gray-500">
-              <div className="w-2 h-2 bg-blue-500 rounded-full animate-pulse"></div>
-              <span>{currentStep_data?.filename || "App.jsx"}</span>
+          <div className="bg-[#18181b] text-zinc-200 p-4 md:p-5 font-mono text-[13px] overflow-auto">
+            <div className="flex items-center justify-between mb-3 pb-2 border-b border-zinc-800 text-[11px] text-zinc-500">
+              <span>src/{currentStep_data?.filename || "App.jsx"}</span>
+              <span>JSX</span>
             </div>
             <div className="leading-relaxed">
               {renderHighlightedCode(displayedCode, currentTokens)}
-              <span className="animate-pulse bg-white w-2 h-5 inline-block ml-1"></span>
+              <span className="inline-block w-[2px] h-4 bg-zinc-200 align-middle ml-0.5 animate-pulse" />
             </div>
           </div>
 
           {/* Preview Side */}
-          <div className="bg-white border-l border-border">
-            <div className="bg-muted/30 px-4 py-2 border-b border-border/50">
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
-                <span>Live Preview</span>
-              </div>
+          <div className="bg-white border-t md:border-t-0 md:border-l border-border/70 flex flex-col">
+            <div className="bg-zinc-50 px-4 py-2 border-b border-zinc-200 flex items-center justify-between">
+              <span className="font-mono text-[11px] text-zinc-500">preview://localhost:3000</span>
+              <span className="text-[11px] font-mono text-emerald-700">200 OK</span>
             </div>
-            <div className="h-full" dangerouslySetInnerHTML={{ __html: currentPreview }} />
+            <div className="flex-1" dangerouslySetInnerHTML={{ __html: currentPreview }} />
           </div>
         </div>
 
-        {/* Progress Indicator */}
-        <div className="bg-muted/30 px-4 py-2 border-t border-border/50">
-          <div className="flex items-center justify-between">
-            <div className="flex gap-2">
-              {codeSteps.map((_, index) => (
-                <div
-                  key={index}
-                  className={`w-2 h-2 rounded-full transition-all duration-300 ${
-                    index === currentStep ? "bg-primary animate-pulse scale-125" : "bg-muted-foreground/30"
-                  }`}
-                />
-              ))}
-            </div>
-            <div className="text-xs text-muted-foreground font-medium">
-              {currentStep_data?.title} - Step {currentStep + 1} of {codeSteps.length}
-            </div>
+        {/* Status Bar */}
+        <div className="bg-muted/30 px-4 py-2 border-t border-border/60 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-1.5">
+            {codeSteps.map((step, index) => (
+              <button
+                key={index}
+                type="button"
+                onClick={() => {
+                  setCurrentStep(index)
+                  setCharIndex(0)
+                  setDisplayedCode("")
+                }}
+                aria-label={`Jump to step ${index + 1}: ${step.title}`}
+                className={`h-1.5 rounded-full transition-all ${
+                  index === currentStep
+                    ? "w-5 bg-foreground"
+                    : "w-1.5 bg-muted-foreground/30 hover:bg-muted-foreground/60"
+                }`}
+              />
+            ))}
           </div>
-        </div>
-      </div>
-
-      {/* Feature Highlights */}
-      <div className="mt-8 grid md:grid-cols-3 gap-4 text-center">
-        <div className="p-4 bg-card/50 rounded-lg border border-border/50 backdrop-blur-sm transition-all duration-300 hover:scale-105 hover:shadow-lg">
-          <div className="w-8 h-8 bg-blue-500/10 rounded-full flex items-center justify-center mx-auto mb-2">
-            <span className="text-blue-500 text-sm">⚡</span>
+          <div className="text-[11px] font-mono text-muted-foreground">
+            {currentStep + 1}/{codeSteps.length} · {currentStep_data?.title}
           </div>
-          <h3 className="font-semibold text-sm mb-1">Live Preview</h3>
-          <p className="text-xs text-muted-foreground">See changes instantly as you type</p>
-        </div>
-        <div className="p-4 bg-card/50 rounded-lg border border-border/50 backdrop-blur-sm transition-all duration-300 hover:scale-105 hover:shadow-lg">
-          <div className="w-8 h-8 bg-green-500/10 rounded-full flex items-center justify-center mx-auto mb-2">
-            <span className="text-green-500 text-sm">🎯</span>
-          </div>
-          <h3 className="font-semibold text-sm mb-1">Smart Completion</h3>
-          <p className="text-xs text-muted-foreground">IntelliSense and auto-completion</p>
-        </div>
-        <div className="p-4 bg-card/50 rounded-lg border border-border/50 backdrop-blur-sm transition-all duration-300 hover:scale-105 hover:shadow-lg">
-          <div className="w-8 h-8 bg-purple-500/10 rounded-full flex items-center justify-center mx-auto mb-2">
-            <span className="text-purple-500 text-sm">🚀</span>
-          </div>
-          <h3 className="font-semibold text-sm mb-1">Hot Reload</h3>
-          <p className="text-xs text-muted-foreground">Instant updates without refresh</p>
         </div>
       </div>
     </div>

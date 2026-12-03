@@ -159,7 +159,7 @@ export function WebContainerPreview({
               variant="ghost"
               size="sm"
               className="h-7 w-7 p-0"
-              onClick={() => window.open(runtime.url!, '_blank', 'noopener')}
+              onClick={() => window.open(runtime.url!, '_blank')}
               title="Open preview in new tab"
             >
               <ExternalLink className="w-3.5 h-3.5" />

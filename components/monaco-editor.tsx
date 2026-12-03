@@ -162,8 +162,8 @@ declare global {
         onChange={handleEditorChange}
         onMount={handleEditorDidMount}
         loading={
-          <div className="h-full w-full flex items-center justify-center bg-background/30">
-            <div className="text-muted-foreground">Just Wait dude! Initalizing Editor For You ❤️ </div>
+          <div className="h-full w-full flex items-center justify-center bg-background/40">
+            <span className="text-xs font-mono text-muted-foreground">Loading editor...</span>
           </div>
         }
         options={{
