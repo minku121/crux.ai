@@ -27,7 +27,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChatMarkdown } from '@/components/chat-markdown';
 import { cn } from '@/lib/utils';
 import {
-  parseBoltArtifactResponse,
+  parseCruxArtifactResponse,
   isImageFile,
   toImageDataUrl,
   ProjectFiles,
@@ -291,8 +291,10 @@ const STACK_OPTIONS: Array<{ id: TechStack; short: string }> = [
 ];
 
 const MODEL_OPTIONS = [
-  { id: 'crux-fast', label: 'Crux Fast' },
   { id: 'crux-simple', label: 'Crux Simple' },
+  { id: 'crux-fast', label: 'Crux Fast' },
+  { id: 'crux-standard', label: 'Crux Standard' },
+  { id: 'crux-pro', label: 'Crux Pro' },
   { id: 'crux-advance', label: 'Crux Advance' },
 ];
 
@@ -565,7 +567,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
         handleEvent(buffer);
       }
 
-      const parsed = parseBoltArtifactResponse(rawContent);
+      const parsed = parseCruxArtifactResponse(rawContent);
       const generatedPaths = Object.keys(parsed.files);
       const hostedMap = new Map(generatedImageLinks.map((l) => [l.path, l.url]));
       const generatedImagePreviews = generatedPaths
@@ -631,7 +633,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   };
 
   const handleApplyMessageFiles = (message: Message) => {
-    const parsed = parseBoltArtifactResponse(message.rawContent || message.content);
+    const parsed = parseCruxArtifactResponse(message.rawContent || message.content);
     if (Object.keys(parsed.files).length === 0 && parsed.shellCommands.length === 0) return;
     onGenerateFiles(parsed.files, parsed.shellCommands, parsed.stack);
     setAppliedMessageIds((prev) => new Set([...prev, message.id]));

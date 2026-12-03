@@ -190,7 +190,7 @@ export function detectProjectStack(files: ProjectFiles): ConcreteStack {
   return 'react';
 }
 
-export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResult {
+export function parseCruxArtifactResponse(rawInput: string): ParsedArtifactResult {
   let raw = rawInput || '';
 
   try {
@@ -207,14 +207,14 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
   const files: ProjectFiles = {};
   const shellCommands: string[] = [];
 
-  const titleMatch = raw.match(/<boltArtifact[^>]*\btitle=["']([^"']+)["'][^>]*>/i);
+  const titleMatch = raw.match(/<(?:crux|bolt)Artifact[^>]*\btitle=["']([^"']+)["'][^>]*>/i);
   const title = titleMatch?.[1];
 
-  const stackMatch = raw.match(/<boltArtifact[^>]*\bstack=["']([^"']+)["'][^>]*>/i);
+  const stackMatch = raw.match(/<(?:crux|bolt)Artifact[^>]*\bstack=["']([^"']+)["'][^>]*>/i);
   const explicitStack = normalizeStackName(stackMatch?.[1]);
 
-  // Match <boltAction ...>...</boltAction> regardless of attribute ordering or quote style
-  const actionRegex = /<boltAction\b([^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  // Match <cruxAction ...>...</cruxAction> (and legacy <boltAction>) regardless of attribute ordering
+  const actionRegex = /<(?:crux|bolt)Action\b([^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
   let match: RegExpExecArray | null;
 
   while ((match = actionRegex.exec(raw)) !== null) {
@@ -274,10 +274,10 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
     }
   }
 
-  // Extract human-readable summary outside <boltArtifact>...</boltArtifact>
+  // Extract human-readable summary outside <cruxArtifact>...</cruxArtifact>
   const summaryText = raw
-    .replace(/<boltArtifact\b[^>]*>[\s\S]*?<\/boltArtifact>/gi, '')
-    .replace(/<boltArtifact\b[^>]*>[\s\S]*/gi, '')
+    .replace(/<(?:crux|bolt)Artifact\b[^>]*>[\s\S]*?<\/(?:crux|bolt)Artifact>/gi, '')
+    .replace(/<(?:crux|bolt)Artifact\b[^>]*>[\s\S]*/gi, '')
     .trim();
 
   const inferredStack =
@@ -291,6 +291,8 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
     stack: inferredStack,
   };
 }
+
+export const parseBoltArtifactResponse = parseCruxArtifactResponse;
 
 export function pickPrimaryFile(files: ProjectFiles): string | null {
   const keys = Object.keys(files).filter((k) => !k.endsWith('/.folder') && !k.startsWith('__'));

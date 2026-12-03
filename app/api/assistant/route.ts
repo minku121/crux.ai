@@ -142,27 +142,48 @@ function classifyError(error: unknown): { message: string; code: string; status:
   };
 }
 
-const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
-  'crux-fast': {
-    label: 'Crux Fast',
-    models: ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.5-flash'],
-  },
-  'crux-simple': {
-    label: 'Crux Simple',
-    models: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'],
-  },
-  'crux-advance': {
-    label: 'Crux Advance',
-    models: ['gemini-pro-latest', 'gemini-3.6-flash', 'gemini-3.5-flash'],
-  },
+const DEFAULT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+  'gemini-flash-latest',
+  'gemini-3.6-flash',
+];
+
+const CRUX_MODEL_MAP: Record<string, { label: string; targetModel: string }> = {
+  'crux-simple': { label: 'Crux Simple', targetModel: 'gemini-3.5-flash-lite' },
+  'crux-fast': { label: 'Crux Fast', targetModel: 'gemini-3.5-flash' },
+  'crux-standard': { label: 'Crux Standard', targetModel: 'gemini-3.6-flash' },
+  'crux-pro': { label: 'Crux Pro', targetModel: 'gemini-flash-latest' },
+  'crux-advance': { label: 'Crux Advance', targetModel: 'gemini-pro-latest' },
 };
 
 function resolveModelTier(requested?: string): { tierId: string; label: string; models: string[] } {
   const key = requested?.trim().toLowerCase() || '';
-  if (key && CRUX_MODEL_TIERS[key]) {
-    return { tierId: key, ...CRUX_MODEL_TIERS[key] };
+  if (key && CRUX_MODEL_MAP[key]) {
+    const { label, targetModel } = CRUX_MODEL_MAP[key];
+    return {
+      tierId: key,
+      label,
+      models: [targetModel, ...DEFAULT_MODELS.filter((m) => m !== targetModel)],
+    };
   }
-  return { tierId: 'crux-simple', ...CRUX_MODEL_TIERS['crux-simple'] };
+
+  // Also accept direct backend model IDs if passed, while keeping the UI label masked
+  const byTarget = Object.entries(CRUX_MODEL_MAP).find(([, v]) => v.targetModel === key);
+  if (byTarget) {
+    const [tierId, { label, targetModel }] = byTarget;
+    return {
+      tierId,
+      label,
+      models: [targetModel, ...DEFAULT_MODELS.filter((m) => m !== targetModel)],
+    };
+  }
+
+  return {
+    tierId: 'crux-simple',
+    label: 'Crux Simple',
+    models: DEFAULT_MODELS,
+  };
 }
 
 const IMAGE_GENERATION_MODELS = [
@@ -300,7 +321,7 @@ async function resolveImageActionsInText(
   imgbbKey: string,
   onDecision?: (label: string, detail?: string) => void
 ): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
-  const imageTagRegex = /<boltAction\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  const imageTagRegex = /<(?:crux|bolt)Action\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
   const matches = Array.from(rawText.matchAll(imageTagRegex));
   if (matches.length === 0) return { text: rawText, hostedLinks: [] };
 
@@ -328,7 +349,7 @@ async function resolveImageActionsInText(
       }
     }
 
-    const replacement = `<boltAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</boltAction>`;
+    const replacement = `<cruxAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</cruxAction>`;
     updated = updated.replace(fullTag, replacement);
   }
 
@@ -339,37 +360,37 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   switch (stack) {
     case 'html':
       return `TARGET STACK: Vanilla HTML + CSS + JavaScript ONLY.
-- Set stack="html" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="html">.
+- Set stack="html" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="html">.
 - Do NOT use React, Vite, TypeScript, JSX, or npm/package.json.
 - Generate clean, self-contained vanilla files: index.html, styles.css, script.js (linked via <link rel="stylesheet" href="styles.css"> and <script src="script.js"></script>).`;
 
     case 'react':
       return `TARGET STACK: React + Vite + TypeScript + Tailwind CSS.
-- Set stack="react" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="react">.
+- Set stack="react" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="react">.
 - Use React 18 functional components, Tailwind CSS classes, and lucide-react icons.
 - Use ONLY real, verified npm version ranges in package.json (for example: "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^0.454.0", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "tailwindcss": "^3.4.1", "postcss": "^8.4.35", "autoprefixer": "^10.4.18", "typescript": "^5.5.3"). NEVER guess nonexistent patch versions like .12 on @types/react-dom.
 - Include package.json ("scripts": { "dev": "vite --host", "build": "vite build" }), vite.config.ts, index.html, src/main.tsx, src/index.css, and src/App.tsx (plus modular src/components/* files).
 - Include clean shell commands at the end:
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm run dev</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm run dev</cruxAction>`;
 
     case 'nextjs':
       return `TARGET STACK: Next.js (App Router) + TypeScript + Tailwind CSS.
-- Set stack="nextjs" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="nextjs">.
+- Set stack="nextjs" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="nextjs">.
 - Include package.json (with next, react, react-dom, tailwindcss, lucide-react, "scripts": { "dev": "next dev", "build": "next build", "start": "next start" }), app/layout.tsx, app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
 - Mark interactive client components with 'use client'; at the top.
 - Include clean shell commands:
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm run dev</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm run dev</cruxAction>`;
 
     case 'node':
       return `TARGET STACK: Node.js (+ Express if web/API server).
-- Set stack="node" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="node">.
+- Set stack="node" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="node">.
 - Use pure-JS packages compatible with WebContainer (e.g., express, cors, uuid — NEVER sqlite3/bcrypt/sharp native bindings).
 - Include package.json with dependencies and "scripts": { "dev": "node server.js", "start": "node server.js" }, plus server.js (or index.js), and public/index.html if the app has a web frontend.
 - ALWAYS include explicit shell commands at the end (one command per tag):
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm start</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm start</cruxAction>`;
 
     case 'auto':
     default:
@@ -380,26 +401,30 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   - Choose "nextjs" (Next.js App Router + Tailwind) when the user asks for Next.js, multi-page SSR/App Router apps, or full-stack React with API routes.
   - Choose "node" (Node.js / Express) when the user asks for a backend server, REST API, CLI tool, or Node.js script (include public/index.html if a UI is helpful).
 - If the user is asking for an incremental change to the existing <current_workspace_files>, keep the existing stack unless they ask to switch.
-- ALWAYS declare your chosen stack on the opening tag: <boltArtifact id="..." title="..." stack="html|react|nextjs|node">.
-- ALWAYS output all root entry files required for your chosen stack AND clean <boltAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
+- ALWAYS declare your chosen stack on the opening tag: <cruxArtifact id="..." title="..." stack="html|react|nextjs|node">.
+- ALWAYS output all root entry files required for your chosen stack AND clean <cruxAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
   }
 }
 
-function buildSystemInstruction(stack: TechStack): string {
+function buildSystemInstruction(stack: TechStack, tierLabel = 'Crux'): string {
   return `${getSystemPrompt('/home/project')}
+
+<model_identity>
+You are ${tierLabel}, a Crux Managed AI model maintained by Minku Singh. You are built on top of multiple underlying LLMs (including Gemini, Claude, and many more) and act as a senior software developer and engineer. If asked who you are or what model you are, identify as ${tierLabel} (Crux Managed, maintained by Minku Singh, built on top of multiple underlying LLMs such as Gemini, Claude, and more).
+</model_identity>
 
 ${BASE_PROMPT}
 
 ${getStackInstruction(stack)}
 
 CRITICAL RESPONSE RULES:
-- Wrap all generated or updated files and shell commands inside a single <boltArtifact id="project-update" title="..." stack="...">...</boltArtifact>.
-- Every code/text/SVG file must use <boltAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</boltAction>.
-- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <boltAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</boltAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
-- For vector logos, icons, and diagrams, emit <boltAction type="file" filePath="public/logo.svg">...</boltAction> with inline SVG markup.
-- Never put markdown \`\`\` fences inside <boltAction> tags.
+- Wrap all generated or updated files and shell commands inside a single <cruxArtifact id="project-update" title="..." stack="...">...</cruxArtifact>.
+- Every code/text/SVG file must use <cruxAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</cruxAction>.
+- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <cruxAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</cruxAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
+- For vector logos, icons, and diagrams, emit <cruxAction type="file" filePath="public/logo.svg">...</cruxAction> with inline SVG markup.
+- Never put markdown \`\`\` fences inside <cruxAction> tags.
 - Always provide complete, runnable code with no TODOs or truncated placeholders.
-- Keep explanations concise outside the <boltArtifact> tag.`;
+- Keep explanations concise outside the <cruxArtifact> tag.`;
 }
 
 function buildFilesContext(currentFiles?: Record<string, { content: string; language?: string }>): string {
@@ -491,7 +516,9 @@ export async function POST(req: NextRequest) {
     }
 
     const genAI = new GoogleGenerativeAI(resolvedApiKey);
-    const systemInstruction = buildSystemInstruction(stack);
+    const selectedTier = resolveModelTier(body.model);
+    const candidateModels = selectedTier.models;
+    const systemInstruction = buildSystemInstruction(stack, selectedTier.label);
     const formattedHistory = normalizeHistory(body.history);
     const filesContext = buildFilesContext(body.currentFiles);
     const effectivePrompt =
@@ -520,9 +547,6 @@ export async function POST(req: NextRequest) {
         })),
       ];
     };
-
-    const selectedTier = resolveModelTier(body.model);
-    const candidateModels = selectedTier.models;
 
     if (body.stream) {
       const encoder = new TextEncoder();
@@ -595,7 +619,7 @@ export async function POST(req: NextRequest) {
 
                 const scanDecisions = () => {
                   if (!detectedArtifact) {
-                    const artifactMatch = fullText.match(/<boltArtifact\b([^>]*)>/i);
+                    const artifactMatch = fullText.match(/<(?:crux|bolt)Artifact\b([^>]*)>/i);
                     if (artifactMatch) {
                       detectedArtifact = true;
                       const attrs = artifactMatch[1];
@@ -608,7 +632,7 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
+                  const fileRegex = /<(?:crux|bolt)Action\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
                   let match: RegExpExecArray | null;
                   while ((match = fileRegex.exec(fullText)) !== null) {
                     const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
@@ -620,10 +644,10 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const shellMatches = fullText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
+                  const shellMatches = fullText.match(/<(?:crux|bolt)Action\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/(?:crux|bolt)Action>/gi);
                   if (shellMatches && shellMatches.length > seenShellCommands) {
                     for (let s = seenShellCommands; s < shellMatches.length; s++) {
-                      const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
+                      const cmd = shellMatches[s].replace(/<\/?(?:crux|bolt)Action[^>]*>/gi, '').trim();
                       if (cmd) {
                         emitDecision('Queued shell command', cmd);
                       }
@@ -656,7 +680,7 @@ export async function POST(req: NextRequest) {
                 while (
                   continues < maxContinues &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-                    (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
+                    (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
                 ) {
                   emitDecision('Continuing output', `pass ${continues + 2}`);
                   const prevLen = fullText.length;
@@ -751,7 +775,7 @@ export async function POST(req: NextRequest) {
         while (
           continues < maxContinues &&
           (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-            (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
+            (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
         ) {
           result = await chat.sendMessage(CONTINUE_PROMPT);
           response = result.response;
