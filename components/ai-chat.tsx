@@ -4,13 +4,6 @@ import React, { useState, useRef, useEffect, FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import {
   Send,
   FileDown,
   KeyRound,
@@ -24,7 +17,15 @@ import {
   X,
 } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { ChatMarkdown } from '@/components/chat-markdown';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { MarkdownText } from '@/components/markdown-text';
+import { MODEL_OPTIONS, getModelLabel } from '@/lib/models';
 import { cn } from '@/lib/utils';
 import {
   parseCruxArtifactResponse,
@@ -35,6 +36,13 @@ import {
   ConcreteStack,
   STACK_LABELS,
 } from '@/lib/parse-artifact';
+
+class AssistantApiError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AssistantApiError';
+  }
+}
 
 interface DecisionItem {
   id: string;
@@ -290,43 +298,9 @@ const STACK_OPTIONS: Array<{ id: TechStack; short: string }> = [
   { id: 'node', short: 'Node.js' },
 ];
 
-const MODEL_OPTIONS = [
-  { id: 'crux-simple', label: 'Crux Simple' },
-  { id: 'crux-fast', label: 'Crux Fast' },
-  { id: 'crux-standard', label: 'Crux Standard' },
-  { id: 'crux-pro', label: 'Crux Pro' },
-  { id: 'crux-advance', label: 'Crux Advance' },
-];
-
 const API_KEY_STORAGE = 'crux_gemini_api_key';
 const IMGBB_KEY_STORAGE = 'crux_imgbb_api_key';
-const MODEL_STORAGE = 'crux_model_tier';
-
-const SAFE_ERROR_MESSAGES = new Set([
-  'Usage limit reached. Please wait a moment and try again.',
-  'Access key is missing or invalid. Please check your key in Settings.',
-  'Access key is not configured. Add your key in Settings to continue.',
-  'Crux AI is temporarily busy. Please try again in a few seconds.',
-  'Unable to fulfill that request. Please rephrase and try again.',
-  'Request is too large. Try shortening your prompt or removing extra attachments.',
-  'Something went wrong while generating your response. Please try again.',
-]);
-
-function maskClientError(err: unknown): string {
-  const msg = err instanceof Error ? err.message : '';
-  if (SAFE_ERROR_MESSAGES.has(msg)) return msg;
-  const lower = msg.toLowerCase();
-  if (lower.includes('limit') || lower.includes('429') || lower.includes('quota')) {
-    return 'Usage limit reached. Please wait a moment and try again.';
-  }
-  if (lower.includes('key') || lower.includes('401') || lower.includes('403')) {
-    return 'Access key is missing or invalid. Please check your key in Settings.';
-  }
-  if (lower.includes('network') || lower.includes('fetch') || lower.includes('abort')) {
-    return 'Connection interrupted. Please check your network and try again.';
-  }
-  return 'Something went wrong while generating your response. Please try again.';
-}
+const MODEL_STORAGE = 'crux_gemini_model';
 
 export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, onSelectFile }: AIChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -340,7 +314,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   const [appliedMessageIds, setAppliedMessageIds] = useState<Set<string>>(new Set());
   const [apiKey, setApiKey] = useState('');
   const [imgbbKey, setImgbbKey] = useState('');
-  const [model, setModel] = useState('crux-simple');
+  const [model, setModel] = useState('gemini-3.5-flash-lite');
   const [showSettings, setShowSettings] = useState(false);
   const [needsKeyHint, setNeedsKeyHint] = useState(false);
 
@@ -352,11 +326,11 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
     try {
       const savedKey = localStorage.getItem(API_KEY_STORAGE) || '';
       const savedImgbb = localStorage.getItem(IMGBB_KEY_STORAGE) || '';
-      const savedModel = localStorage.getItem(MODEL_STORAGE) || 'crux-simple';
+      const savedModel = localStorage.getItem(MODEL_STORAGE) || 'gemini-3.5-flash-lite';
       if (savedKey) setApiKey(savedKey);
       if (savedImgbb) setImgbbKey(savedImgbb);
       const validIds = new Set(MODEL_OPTIONS.map((m) => m.id));
-      setModel(validIds.has(savedModel) ? savedModel : 'crux-simple');
+      setModel(validIds.has(savedModel) ? savedModel : 'gemini-3.5-flash-lite');
     } catch {
       // Ignore storage errors
     }
@@ -499,12 +473,14 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       const contentType = res.headers.get('content-type') || '';
 
       if (!res.ok || !contentType.includes('application/x-ndjson') || !res.body) {
-        const data = await res.json().catch(() => null);
+        const data = await res.json();
         if (data?.code === 'MISSING_API_KEY' || data?.code === 'INVALID_API_KEY') {
           setNeedsKeyHint(true);
           setShowSettings(true);
         }
-        throw new Error(data?.error || 'Something went wrong while generating your response. Please try again.');
+        throw new AssistantApiError(
+          data?.error || 'Unable to complete this request right now. Please try again.'
+        );
       }
 
       const reader = res.body.getReader();
@@ -541,14 +517,16 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
           );
         } else if (evt.type === 'done') {
           rawContent = evt.text || '';
-          modelUsed = evt.model;
+          modelUsed = evt.model ? (MODEL_OPTIONS.some((m) => m.label === evt.model) ? evt.model : getModelLabel(evt.model)) : undefined;
           generatedImageLinks = evt.generatedImageLinks || [];
         } else if (evt.type === 'error') {
           if (evt.code === 'MISSING_API_KEY' || evt.code === 'INVALID_API_KEY') {
             setNeedsKeyHint(true);
             setShowSettings(true);
           }
-          throw new Error(evt.error || 'Failed to process AI request.');
+          throw new AssistantApiError(
+            evt.error || 'Unable to complete this request right now. Please try again.'
+          );
         }
       };
 
@@ -609,7 +587,10 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
         setAppliedMessageIds((prev) => new Set([...prev, assistantId]));
       }
     } catch (err: unknown) {
-      const errorMsg = maskClientError(err);
+      const errorMsg =
+        err instanceof AssistantApiError
+          ? err.message
+          : 'Unable to reach the assistant right now. Please try again.';
       setMessages((prev) => [
         ...prev,
         {
@@ -646,17 +627,17 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       <div className="h-9 px-3 border-b border-border/50 flex items-center justify-between gap-2 shrink-0">
         <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Assistant</span>
         <div className="flex items-center gap-1">
-          <Select value={selectedStack} onValueChange={(v) => onStackChange(v as TechStack)}>
+          <Select value={selectedStack} onValueChange={(val) => onStackChange(val as TechStack)}>
             <SelectTrigger
               aria-label="Target stack"
               title="Target stack"
-              className="h-6 w-auto min-w-[92px] gap-1.5 rounded border border-border/50 bg-background px-2 py-0 text-[11px] font-mono text-foreground shadow-none focus:ring-1"
+              className="h-6 w-auto min-w-[92px] gap-1 rounded border border-border/50 bg-background px-2 py-0 text-[11px] font-mono text-muted-foreground hover:text-foreground focus:ring-1 focus:ring-ring focus:ring-offset-0"
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent align="end" className="min-w-[120px]">
+            <SelectContent align="end" className="min-w-[130px]">
               {STACK_OPTIONS.map((opt) => (
-                <SelectItem key={opt.id} value={opt.id} className="text-xs font-mono py-1.5">
+                <SelectItem key={opt.id} value={opt.id} className="text-xs font-mono">
                   {opt.short}
                 </SelectItem>
               ))}
@@ -694,18 +675,18 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
           <div className="space-y-1">
             <label className="font-medium flex items-center gap-1.5 text-foreground">
               <KeyRound className="h-3.5 w-3.5 text-primary" />
-              API Key {apiKey ? '(Saved locally)' : '(Optional if set in .env)'}
+              Gemini API Key {apiKey ? '(Saved locally)' : '(Optional if set in .env.local)'}
             </label>
             <Input
               type="password"
               value={apiKey}
               onChange={(e) => saveApiKey(e.target.value)}
-              placeholder="Enter API key..."
+              placeholder="AIza..."
               className="h-8 text-xs"
             />
             {needsKeyHint && (
               <p className="text-[11px] text-amber-500">
-                Enter your API key above or configure it in .env to continue.
+                Enter your Google AI Studio Gemini API key above (or set GEMINI_API_KEY in .env.local) to generate code.
               </p>
             )}
           </div>
@@ -722,7 +703,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
           <div className="space-y-1">
             <label className="font-medium text-foreground">Model</label>
             <Select value={model} onValueChange={saveModel}>
-              <SelectTrigger className="w-full h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground">
+              <SelectTrigger className="h-8 w-full text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -831,12 +812,12 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
                     </div>
                   )}
 
-                  {message.role === 'user' ? (
+                  {message.role === 'assistant' && !message.isError ? (
+                    <MarkdownText content={message.content} />
+                  ) : (
                     <div className="whitespace-pre-wrap break-words text-xs leading-relaxed">
                       {message.content}
                     </div>
-                  ) : (
-                    <ChatMarkdown content={message.content} />
                   )}
 
                   {message.generatedImagePreviews && message.generatedImagePreviews.length > 0 && (

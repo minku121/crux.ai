@@ -8,6 +8,7 @@ import {
   type TechStack,
 } from '@/lib/parse-artifact';
 import { uploadBase64ToImgBB } from '@/lib/imgbb';
+import { getModelLabel } from '@/lib/models';
 
 interface ChatHistoryItem {
   role: 'user' | 'assistant' | 'model';
@@ -65,18 +66,18 @@ function isFallbackEligibleError(err: unknown): boolean {
 }
 
 function classifyError(error: unknown): { message: string; code: string; status: number } {
-  const raw = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
 
   if (
     raw.includes('api_key_invalid') ||
     raw.includes('api key not valid') ||
-    raw.includes('401') ||
-    raw.includes('403') ||
     raw.includes('permission_denied') ||
-    raw.includes('unauthenticated')
+    raw.includes('unauthenticated') ||
+    raw.includes('401') ||
+    raw.includes('403')
   ) {
     return {
-      message: 'Access key is missing or invalid. Please check your key in Settings.',
+      message: 'API key issue. Please check or update your Gemini API key in Settings.',
       code: 'INVALID_API_KEY',
       status: 401,
     };
@@ -90,7 +91,7 @@ function classifyError(error: unknown): { message: string; code: string; status:
     raw.includes('too many requests')
   ) {
     return {
-      message: 'Usage limit reached. Please wait a moment and try again.',
+      message: 'Usage limit reached. Please wait a moment or try switching models in Settings.',
       code: 'RATE_LIMIT',
       status: 429,
     };
@@ -98,19 +99,29 @@ function classifyError(error: unknown): { message: string; code: string; status:
 
   if (
     raw.includes('503') ||
-    raw.includes('502') ||
-    raw.includes('504') ||
-    raw.includes('unavailable') ||
+    raw.includes('500') ||
     raw.includes('overloaded') ||
+    raw.includes('unavailable') ||
     raw.includes('high demand') ||
-    raw.includes('timeout') ||
-    raw.includes('fetch failed') ||
-    raw.includes('econnreset')
+    raw.includes('internal')
   ) {
     return {
-      message: 'Crux AI is temporarily busy. Please try again in a few seconds.',
-      code: 'SERVICE_BUSY',
+      message: 'Service is temporarily busy. Please try again in a few seconds.',
+      code: 'SERVICE_UNAVAILABLE',
       status: 503,
+    };
+  }
+
+  if (
+    raw.includes('404') ||
+    raw.includes('not found') ||
+    raw.includes('not supported') ||
+    raw.includes('no longer available')
+  ) {
+    return {
+      message: 'Selected model is currently unavailable. Try another model in Settings.',
+      code: 'MODEL_UNAVAILABLE',
+      status: 404,
     };
   }
 
@@ -121,22 +132,43 @@ function classifyError(error: unknown): { message: string; code: string; status:
     raw.includes('blocked')
   ) {
     return {
-      message: 'Unable to fulfill that request. Please rephrase and try again.',
+      message: 'This request could not be completed by content filters. Try rephrasing your prompt.',
       code: 'CONTENT_BLOCKED',
       status: 400,
     };
   }
 
-  if (raw.includes('413') || raw.includes('too large') || raw.includes('context length')) {
+  if (
+    raw.includes('413') ||
+    raw.includes('too large') ||
+    raw.includes('token') ||
+    raw.includes('context length') ||
+    raw.includes('exceeds')
+  ) {
     return {
-      message: 'Request is too large. Try shortening your prompt or removing extra attachments.',
-      code: 'REQUEST_TOO_LARGE',
-      status: 400,
+      message: 'Request is too large for the current context. Try removing attachments or starting a new chat.',
+      code: 'CONTEXT_TOO_LARGE',
+      status: 413,
+    };
+  }
+
+  if (
+    raw.includes('timeout') ||
+    raw.includes('timed out') ||
+    raw.includes('fetch failed') ||
+    raw.includes('econn') ||
+    raw.includes('enotfound') ||
+    raw.includes('network')
+  ) {
+    return {
+      message: 'Connection issue while contacting the assistant. Please try again.',
+      code: 'NETWORK_ERROR',
+      status: 504,
     };
   }
 
   return {
-    message: 'Something went wrong while generating your response. Please try again.',
+    message: 'Something went wrong while generating a response. Please try again.',
     code: 'AI_ERROR',
     status: 500,
   };
@@ -148,43 +180,6 @@ const DEFAULT_MODELS = [
   'gemini-flash-latest',
   'gemini-3.6-flash',
 ];
-
-const CRUX_MODEL_MAP: Record<string, { label: string; targetModel: string }> = {
-  'crux-simple': { label: 'Crux Simple', targetModel: 'gemini-3.5-flash-lite' },
-  'crux-fast': { label: 'Crux Fast', targetModel: 'gemini-3.5-flash' },
-  'crux-standard': { label: 'Crux Standard', targetModel: 'gemini-3.6-flash' },
-  'crux-pro': { label: 'Crux Pro', targetModel: 'gemini-flash-latest' },
-  'crux-advance': { label: 'Crux Advance', targetModel: 'gemini-pro-latest' },
-};
-
-function resolveModelTier(requested?: string): { tierId: string; label: string; models: string[] } {
-  const key = requested?.trim().toLowerCase() || '';
-  if (key && CRUX_MODEL_MAP[key]) {
-    const { label, targetModel } = CRUX_MODEL_MAP[key];
-    return {
-      tierId: key,
-      label,
-      models: [targetModel, ...DEFAULT_MODELS.filter((m) => m !== targetModel)],
-    };
-  }
-
-  // Also accept direct backend model IDs if passed, while keeping the UI label masked
-  const byTarget = Object.entries(CRUX_MODEL_MAP).find(([, v]) => v.targetModel === key);
-  if (byTarget) {
-    const [tierId, { label, targetModel }] = byTarget;
-    return {
-      tierId,
-      label,
-      models: [targetModel, ...DEFAULT_MODELS.filter((m) => m !== targetModel)],
-    };
-  }
-
-  return {
-    tierId: 'crux-simple',
-    label: 'Crux Simple',
-    models: DEFAULT_MODELS,
-  };
-}
 
 const IMAGE_GENERATION_MODELS = [
   'gemini-2.5-flash-image',
@@ -338,7 +333,8 @@ async function resolveImageActionsInText(
     onDecision?.(`Generating image ${filePath}`);
     const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
     onDecision?.(
-      generated.isFallback ? `Prepared fallback visual ${filePath}` : `Generated image ${filePath}`
+      generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
+      generated.modelUsed ? getModelLabel(generated.modelUsed) : undefined
     );
 
     if (imgbbKey && !generated.isFallback) {
@@ -406,12 +402,8 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   }
 }
 
-function buildSystemInstruction(stack: TechStack, tierLabel = 'Crux'): string {
+function buildSystemInstruction(stack: TechStack): string {
   return `${getSystemPrompt('/home/project')}
-
-<model_identity>
-You are ${tierLabel}, a Crux Managed AI model maintained by Minku Singh. You are built on top of multiple underlying LLMs (including Gemini, Claude, and many more) and act as a senior software developer and engineer. If asked who you are or what model you are, identify as ${tierLabel} (Crux Managed, maintained by Minku Singh, built on top of multiple underlying LLMs such as Gemini, Claude, and more).
-</model_identity>
 
 ${BASE_PROMPT}
 
@@ -508,7 +500,8 @@ export async function POST(req: NextRequest) {
     if (!resolvedApiKey) {
       return NextResponse.json(
         {
-          error: 'Access key is not configured. Add your key in Settings to continue.',
+          error:
+            'No Gemini API key configured. Add GEMINI_API_KEY to .env.local or paste your key in the AI Assistant settings.',
           code: 'MISSING_API_KEY',
         },
         { status: 400 }
@@ -516,9 +509,7 @@ export async function POST(req: NextRequest) {
     }
 
     const genAI = new GoogleGenerativeAI(resolvedApiKey);
-    const selectedTier = resolveModelTier(body.model);
-    const candidateModels = selectedTier.models;
-    const systemInstruction = buildSystemInstruction(stack, selectedTier.label);
+    const systemInstruction = buildSystemInstruction(stack);
     const formattedHistory = normalizeHistory(body.history);
     const filesContext = buildFilesContext(body.currentFiles);
     const effectivePrompt =
@@ -547,6 +538,10 @@ export async function POST(req: NextRequest) {
         })),
       ];
     };
+
+    const candidateModels = body.model?.trim()
+      ? [body.model.trim(), ...DEFAULT_MODELS.filter((m) => m !== body.model?.trim())]
+      : DEFAULT_MODELS;
 
     if (body.stream) {
       const encoder = new TextEncoder();
@@ -595,11 +590,11 @@ export async function POST(req: NextRequest) {
 
             const userParts = buildUserParts(uploadedUserImages);
 
-            emitDecision('Selected model', selectedTier.label);
             let lastError: unknown = null;
 
             for (let i = 0; i < candidateModels.length; i++) {
               const modelName = candidateModels[i];
+              emitDecision('Querying model', getModelLabel(modelName));
 
               try {
                 const model = genAI.getGenerativeModel({
@@ -644,7 +639,9 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const shellMatches = fullText.match(/<(?:crux|bolt)Action\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/(?:crux|bolt)Action>/gi);
+                  const shellMatches = fullText.match(
+                    /<(?:crux|bolt)Action\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/(?:crux|bolt)Action>/gi
+                  );
                   if (shellMatches && shellMatches.length > seenShellCommands) {
                     for (let s = seenShellCommands; s < shellMatches.length; s++) {
                       const cmd = shellMatches[s].replace(/<\/?(?:crux|bolt)Action[^>]*>/gi, '').trim();
@@ -700,7 +697,7 @@ export async function POST(req: NextRequest) {
                 emit({
                   type: 'done',
                   text: fullText,
-                  model: selectedTier.label,
+                  model: getModelLabel(modelName) || 'Crux Model',
                   requestedStack: stack,
                   generatedImageLinks:
                     resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
@@ -710,21 +707,21 @@ export async function POST(req: NextRequest) {
               } catch (err: unknown) {
                 lastError = err;
                 if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
-                  emitDecision('Adjusting capacity', selectedTier.label);
+                  emitDecision('Model unavailable, trying fallback', getModelLabel(candidateModels[i + 1]));
                   continue;
                 }
                 throw err;
               }
             }
 
-            throw lastError || new Error('All configured models failed.');
+            throw lastError || new Error('All configured Gemini models failed.');
           } catch (error: unknown) {
-            console.error('Assistant streaming error:', error);
-            const { message, code } = classifyError(error);
+            console.error('Error in Gemini streaming API call:', error);
+            const classified = classifyError(error);
             emit({
               type: 'error',
-              error: message,
-              code,
+              error: classified.message,
+              code: classified.code,
             });
             controller.close();
           }
@@ -790,7 +787,7 @@ export async function POST(req: NextRequest) {
 
         return NextResponse.json({
           text: fullText,
-          model: selectedTier.label,
+          model: getModelLabel(modelName) || 'Crux Model',
           requestedStack: stack,
           uploadedImages: uploadedUserImages,
           generatedImageLinks: resolvedImgResult.hostedLinks,
@@ -804,17 +801,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    throw lastError || new Error('All configured models failed.');
+    throw lastError || new Error('All configured Gemini models failed.');
   } catch (error: unknown) {
-    console.error('Assistant API error:', error);
-    const { message, code, status } = classifyError(error);
+    console.error('Error in Gemini API call:', error);
+    const classified = classifyError(error);
 
     return NextResponse.json(
       {
-        error: message,
-        code,
+        error: classified.message,
+        code: classified.code,
       },
-      { status }
+      { status: classified.status }
     );
   }
 }
