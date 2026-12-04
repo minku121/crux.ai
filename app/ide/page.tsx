@@ -70,6 +70,7 @@ export default function IDEPage() {
   const [shellCommands, setShellCommands] = useState<string[]>([]);
   const [shellBatchId, setShellBatchId] = useState(0);
   const [aiBatchId, setAiBatchId] = useState(0);
+  const [isAiGenerating, setIsAiGenerating] = useState(false);
   const workspaceStackRef = useRef<ConcreteStack | null>(null);
   const filesRef = useRef<ProjectFiles>({});
   workspaceStackRef.current = workspaceStack;
@@ -94,9 +95,9 @@ export default function IDEPage() {
     }
   }, []);
 
-  // Reconcile IDE file changes with WebContainer FS without triggering full server restarts
+  // Reconcile IDE file changes with WebContainer FS once AI writing completes
   useEffect(() => {
-    if (!webcontainer || Object.keys(files).length === 0) return;
+    if (!webcontainer || isAiGenerating || Object.keys(files).length === 0) return;
 
     const timer = setTimeout(() => {
       syncFilesToWebContainer(webcontainer, files).catch((err) =>
@@ -105,7 +106,7 @@ export default function IDEPage() {
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [files, webcontainer]);
+  }, [files, webcontainer, isAiGenerating]);
 
   const handleGenerateFromAI = useCallback(
     (generatedFiles: ProjectFiles, commands?: string[], detectedStack?: ConcreteStack) => {
@@ -375,6 +376,7 @@ export default function IDEPage() {
             shellCommands={shellCommands}
             shellBatchId={shellBatchId}
             aiBatchId={aiBatchId}
+            isGenerating={isAiGenerating}
             webContainer={webcontainer}
             webContainerLoading={webContainerLoading}
             webContainerError={webContainerError}
@@ -394,6 +396,7 @@ export default function IDEPage() {
             onStackChange={setSelectedStack}
             onGenerateFiles={handleGenerateFromAI}
             onSelectFile={handleFileSelect}
+            onGeneratingChange={setIsAiGenerating}
           />
         </ResizablePanel>
       </ResizablePanelGroup>

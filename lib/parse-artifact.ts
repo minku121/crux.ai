@@ -190,7 +190,7 @@ export function detectProjectStack(files: ProjectFiles): ConcreteStack {
   return 'react';
 }
 
-export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResult {
+export function parseCruxArtifactResponse(rawInput: string): ParsedArtifactResult {
   let raw = rawInput || '';
 
   try {
@@ -207,14 +207,14 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
   const files: ProjectFiles = {};
   const shellCommands: string[] = [];
 
-  const titleMatch = raw.match(/<boltArtifact[^>]*\btitle=["']([^"']+)["'][^>]*>/i);
+  const titleMatch = raw.match(/<(?:crux|bolt)Artifact[^>]*\btitle=["']([^"']+)["'][^>]*>/i);
   const title = titleMatch?.[1];
 
-  const stackMatch = raw.match(/<boltArtifact[^>]*\bstack=["']([^"']+)["'][^>]*>/i);
+  const stackMatch = raw.match(/<(?:crux|bolt)Artifact[^>]*\bstack=["']([^"']+)["'][^>]*>/i);
   const explicitStack = normalizeStackName(stackMatch?.[1]);
 
-  // Match <boltAction ...>...</boltAction> regardless of attribute ordering or quote style
-  const actionRegex = /<boltAction\b([^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  // Match <cruxAction ...>...</cruxAction> (and legacy <boltAction>) regardless of attribute ordering
+  const actionRegex = /<(?:crux|bolt)Action\b([^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
   let match: RegExpExecArray | null;
 
   while ((match = actionRegex.exec(raw)) !== null) {
@@ -274,10 +274,10 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
     }
   }
 
-  // Extract human-readable summary outside <boltArtifact>...</boltArtifact>
+  // Extract human-readable summary outside <cruxArtifact>...</cruxArtifact> (or legacy <boltArtifact>)
   const summaryText = raw
-    .replace(/<boltArtifact\b[^>]*>[\s\S]*?<\/boltArtifact>/gi, '')
-    .replace(/<boltArtifact\b[^>]*>[\s\S]*/gi, '')
+    .replace(/<(?:crux|bolt)Artifact\b[^>]*>[\s\S]*?<\/(?:crux|bolt)Artifact>/gi, '')
+    .replace(/<(?:crux|bolt)Artifact\b[^>]*>[\s\S]*/gi, '')
     .trim();
 
   const inferredStack =
@@ -291,6 +291,8 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
     stack: inferredStack,
   };
 }
+
+export const parseBoltArtifactResponse = parseCruxArtifactResponse;
 
 export interface IncompleteActionInfo {
   type: string;
@@ -312,11 +314,13 @@ export interface PartialArtifactCheckpoint {
 
 export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtifactCheckpoint {
   const raw = rawInput || '';
-  const openArtifactMatch = raw.match(/<boltArtifact\b[^>]*>/i);
+  const openArtifactMatch = raw.match(/<(?:crux|bolt)Artifact\b[^>]*>/i);
   const hasArtifactTag = Boolean(openArtifactMatch);
-  const hasClosedArtifact = /<\/boltArtifact>/i.test(raw);
+  const hasClosedArtifact = /<\/(?:crux|bolt)Artifact>/i.test(raw);
 
-  const actionMatches = Array.from(raw.matchAll(/<boltAction\b([^>]*)>[\s\S]*?<\/boltAction>/gi));
+  const actionMatches = Array.from(
+    raw.matchAll(/<(?:crux|bolt)Action\b([^>]*)>[\s\S]*?<\/(?:crux|bolt)Action>/gi)
+  );
   let completedRawPrefix = '';
   let trailing = '';
 
@@ -326,10 +330,11 @@ export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtif
     completedRawPrefix = raw.slice(0, lastEnd);
     trailing = raw.slice(lastEnd);
 
-    if (hasClosedArtifact && /<\/boltArtifact>/i.test(trailing)) {
-      const closedIdx = raw.search(/<\/boltArtifact>/i);
-      const afterClose = raw.slice(closedIdx + '</boltArtifact>'.length);
-      if (!/<boltArtifact\b/i.test(afterClose) && !/<boltAction\b/i.test(afterClose)) {
+    if (hasClosedArtifact && /<\/(?:crux|bolt)Artifact>/i.test(trailing)) {
+      const closedIdx = raw.search(/<\/(?:crux|bolt)Artifact>/i);
+      const closedTagLen = raw.slice(closedIdx).match(/^<\/(?:crux|bolt)Artifact>/i)?.[0].length || 15;
+      const afterClose = raw.slice(closedIdx + closedTagLen);
+      if (!/<(?:crux|bolt)Artifact\b/i.test(afterClose) && !/<(?:crux|bolt)Action\b/i.test(afterClose)) {
         completedRawPrefix = raw;
         trailing = '';
       }
@@ -344,7 +349,7 @@ export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtif
 
   let incompleteAction: IncompleteActionInfo | null = null;
   if (trailing) {
-    const unclosedMatch = trailing.match(/<boltAction\b([^>]*)>([\s\S]*)$/i);
+    const unclosedMatch = trailing.match(/<(?:crux|bolt)Action\b([^>]*)>([\s\S]*)$/i);
     if (unclosedMatch) {
       const attrs = unclosedMatch[1] || '';
       const body = unclosedMatch[2] || '';
@@ -358,7 +363,7 @@ export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtif
     }
   }
 
-  // Avoid triggering fenced HTML fallback on an incomplete <boltArtifact> header alone
+  // Avoid triggering fenced HTML fallback on an incomplete <cruxArtifact> header alone
   const parsed =
     hasArtifactTag && actionMatches.length === 0
       ? {
@@ -368,13 +373,13 @@ export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtif
           title: openArtifactMatch?.[0].match(/\btitle=["']([^"']+)["']/i)?.[1],
           stack: normalizeStackName(openArtifactMatch?.[0].match(/\bstack=["']([^"']+)["']/i)?.[1]),
         }
-      : parseBoltArtifactResponse(completedRawPrefix);
+      : parseCruxArtifactResponse(completedRawPrefix);
 
   const completedFilePaths = Object.keys(parsed.files);
   const isCompleteArtifact =
     !incompleteAction &&
-    ((hasArtifactTag && hasClosedArtifact && /<\/boltArtifact>\s*[\s\S]*$/i.test(raw)) ||
-      (!hasArtifactTag && !/<boltAction\b/i.test(raw) && raw.trim().length > 0));
+    ((hasArtifactTag && hasClosedArtifact && /<\/(?:crux|bolt)Artifact>\s*[\s\S]*$/i.test(raw)) ||
+      (!hasArtifactTag && !/<(?:crux|bolt)Action\b/i.test(raw) && raw.trim().length > 0));
 
   return {
     completedFiles: parsed.files,
@@ -396,11 +401,13 @@ export function mergeArtifactResponses(baseRaw: string, continuationRaw: string)
   if (!cont) return base;
 
   const baseCheckpoint = extractPartialArtifactCheckpoint(base);
-  const contOpenMatch = cont.match(/<boltArtifact\b[^>]*>/i);
+  const contOpenMatch = cont.match(/<(?:crux|bolt)Artifact\b[^>]*>/i);
 
   if (baseCheckpoint.hasArtifactTag) {
-    let basePrefix = baseCheckpoint.completedRawPrefix.replace(/<\/boltArtifact>[\s\S]*$/i, '').trimEnd();
-    if (!/<boltArtifact\b/i.test(basePrefix) && contOpenMatch) {
+    let basePrefix = baseCheckpoint.completedRawPrefix
+      .replace(/<\/(?:crux|bolt)Artifact>[\s\S]*$/i, '')
+      .trimEnd();
+    if (!/<(?:crux|bolt)Artifact\b/i.test(basePrefix) && contOpenMatch) {
       basePrefix = `${basePrefix}\n${contOpenMatch[0]}`.trim();
     }
 
@@ -410,25 +417,26 @@ export function mergeArtifactResponses(baseRaw: string, continuationRaw: string)
     if (contOpenMatch && contOpenMatch.index !== undefined) {
       const start = contOpenMatch.index + contOpenMatch[0].length;
       const rest = cont.slice(start);
-      const closeIdx = rest.search(/<\/boltArtifact>/i);
-      if (closeIdx !== -1) {
-        contBody = rest.slice(0, closeIdx).trim();
-        postSummary = rest.slice(closeIdx + '</boltArtifact>'.length).trim();
+      const closeMatch = rest.match(/<\/(?:crux|bolt)Artifact>/i);
+      if (closeMatch && closeMatch.index !== undefined) {
+        contBody = rest.slice(0, closeMatch.index).trim();
+        postSummary = rest.slice(closeMatch.index + closeMatch[0].length).trim();
       } else {
         contBody = rest.trim();
       }
     } else {
-      const closeIdx = cont.search(/<\/boltArtifact>/i);
-      if (closeIdx !== -1) {
-        contBody = cont.slice(0, closeIdx).trim();
-        postSummary = cont.slice(closeIdx + '</boltArtifact>'.length).trim();
+      const closeMatch = cont.match(/<\/(?:crux|bolt)Artifact>/i);
+      if (closeMatch && closeMatch.index !== undefined) {
+        contBody = cont.slice(0, closeMatch.index).trim();
+        postSummary = cont.slice(closeMatch.index + closeMatch[0].length).trim();
       }
     }
 
-    const contHasClose = /<\/boltArtifact>/i.test(cont);
+    const contHasClose = /<\/(?:crux|bolt)Artifact>/i.test(cont);
+    const closeTag = /<boltArtifact\b/i.test(basePrefix) ? '</boltArtifact>' : '</cruxArtifact>';
     const parts = [basePrefix];
     if (contBody) parts.push(contBody);
-    if (contHasClose) parts.push('</boltArtifact>');
+    if (contHasClose) parts.push(closeTag);
     if (postSummary) parts.push('', postSummary);
     return parts.join('\n');
   }

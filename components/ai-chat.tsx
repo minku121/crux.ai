@@ -30,7 +30,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChatMarkdown } from '@/components/chat-markdown';
 import { cn } from '@/lib/utils';
 import {
-  parseBoltArtifactResponse,
+  parseCruxArtifactResponse,
   extractPartialArtifactCheckpoint,
   isImageFile,
   toImageDataUrl,
@@ -269,6 +269,7 @@ interface AIChatProps {
   onStackChange: (stack: TechStack) => void;
   onGenerateFiles: (files: ProjectFiles, shellCommands?: string[], detectedStack?: ConcreteStack) => void;
   onSelectFile?: (path: string) => void;
+  onGeneratingChange?: (generating: boolean) => void;
 }
 
 const QUICK_PROMPTS_BY_STACK: Record<TechStack, string[]> = {
@@ -370,7 +371,14 @@ function maskClientError(err: unknown): string {
   return 'Something went wrong while generating your response. Please try again.';
 }
 
-export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, onSelectFile }: AIChatProps) {
+export function AIChat({
+  files,
+  selectedStack,
+  onStackChange,
+  onGenerateFiles,
+  onSelectFile,
+  onGeneratingChange,
+}: AIChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
@@ -394,6 +402,10 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   const userCancelledRef = useRef(false);
   const onGenerateFilesRef = useRef(onGenerateFiles);
   onGenerateFilesRef.current = onGenerateFiles;
+
+  useEffect(() => {
+    onGeneratingChange?.(loading);
+  }, [loading, onGeneratingChange]);
 
   useEffect(() => {
     try {
@@ -844,7 +856,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       }
 
       if (finishedSuccessfully) {
-        const parsed = parseBoltArtifactResponse(completedRawContent);
+        const parsed = parseCruxArtifactResponse(completedRawContent);
         const mergedFiles: ProjectFiles = {
           ...turnGeneratedFiles,
           ...parsed.files,
@@ -961,7 +973,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   };
 
   const handleApplyMessageFiles = (message: Message) => {
-    const parsed = parseBoltArtifactResponse(message.rawContent || message.content);
+    const parsed = parseCruxArtifactResponse(message.rawContent || message.content);
     if (Object.keys(parsed.files).length === 0 && parsed.shellCommands.length === 0) return;
     onGenerateFiles(parsed.files, parsed.shellCommands, parsed.stack);
     setAppliedMessageIds((prev) => new Set([...prev, message.id]));

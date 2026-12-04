@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, type ReactNode } from 'react';
+import { useState, useEffect, useRef, type ReactNode } from 'react';
 import type { WebContainer } from '@webcontainer/api';
 import {
   RefreshCw,
@@ -36,6 +36,7 @@ interface WebContainerPreviewProps {
   shellCommands?: string[];
   shellBatchId?: number;
   aiBatchId?: number;
+  isGenerating?: boolean;
   headerLeft?: ReactNode;
   onFileChange?: (path: string, content: string) => void;
   onStatusChange?: (status: PreviewStatus) => void;
@@ -52,6 +53,7 @@ export function WebContainerPreview({
   shellCommands = [],
   shellBatchId = 0,
   aiBatchId = 0,
+  isGenerating = false,
   headerLeft,
   onFileChange,
   onStatusChange,
@@ -60,6 +62,7 @@ export function WebContainerPreview({
 }: WebContainerPreviewProps) {
   const [runtime, setRuntime] = useState<WebContainerRuntimeState>(() => getWebContainerRuntimeState());
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const hadFilesRef = useRef(Object.keys(files).length > 0);
 
   useEffect(() => {
     return subscribeWebContainerRuntime((next) => {
@@ -69,29 +72,42 @@ export function WebContainerPreview({
     });
   }, [onStatusChange, onLogsChange]);
 
-  // Reset container session when workspace is cleared
+  // Reset single container session only when a populated workspace is cleared
   useEffect(() => {
-    if (Object.keys(files).length === 0) {
-      resetWebContainerSession();
+    const hasNow = Object.keys(files).length > 0;
+    if (hadFilesRef.current && !hasNow) {
+      void resetWebContainerSession();
     }
+    hadFilesRef.current = hasNow;
   }, [files]);
 
-  // Ensure server is running when WebContainer view is active; if already running, reconciles files cleanly without restarting!
+  // Pause container automation while AI is writing; run/reconcile immediately once finished
   useEffect(() => {
-    if (!isActive || Object.keys(files).length === 0) return;
+    if (!isActive || isGenerating || Object.keys(files).length === 0) return;
     if (webContainerLoading || !webContainer) return;
 
-    ensureWebContainerRunning({
+    void ensureWebContainerRunning({
       files,
       shellCommands,
       shellBatchId,
       aiBatchId,
       onFileChange,
     });
-  }, [isActive, files, webContainer, webContainerLoading, shellCommands, shellBatchId, aiBatchId, onFileChange]);
+  }, [
+    isActive,
+    isGenerating,
+    files,
+    webContainer,
+    webContainerLoading,
+    shellCommands,
+    shellBatchId,
+    aiBatchId,
+    onFileChange,
+  ]);
 
   const effectiveError = runtime.error || webContainerError?.message || null;
   const effectiveStatus = webContainerError ? 'error' : runtime.status;
+  const hasFiles = Object.keys(files).length > 0;
 
   return (
     <div
@@ -103,12 +119,17 @@ export function WebContainerPreview({
         <div className="flex items-center gap-2 min-w-0">
           {headerLeft}
           <span className="text-[10px] font-mono text-muted-foreground capitalize">
-            {webContainerLoading ? 'booting' : effectiveStatus}
+            {webContainerLoading ? 'booting' : isGenerating ? 'waiting for AI' : effectiveStatus}
           </span>
         </div>
         <div className="flex items-center gap-1">
           {effectiveStatus === 'running' || effectiveStatus === 'booting' || effectiveStatus === 'installing' ? (
-            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs gap-1" onClick={() => stopWebContainerServer()}>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs gap-1"
+              onClick={() => void stopWebContainerServer()}
+            >
               <Square className="w-3 h-3" />
               Stop
             </Button>
@@ -118,15 +139,16 @@ export function WebContainerPreview({
               size="sm"
               className="h-7 px-2.5 text-xs gap-1"
               onClick={() =>
-                ensureWebContainerRunning({
+                void ensureWebContainerRunning({
                   files,
                   shellCommands,
                   shellBatchId,
+                  aiBatchId,
                   forceRestart: true,
                   onFileChange,
                 })
               }
-              disabled={Object.keys(files).length === 0 || webContainerLoading}
+              disabled={!hasFiles || webContainerLoading || isGenerating}
             >
               <Play className="w-3 h-3" />
               Run
@@ -137,20 +159,23 @@ export function WebContainerPreview({
             size="sm"
             className="h-7 w-7 p-0"
             onClick={() =>
-              ensureWebContainerRunning({
+              void ensureWebContainerRunning({
                 files,
                 shellCommands,
                 shellBatchId,
+                aiBatchId,
                 forceRestart: true,
                 forceInstall: true,
                 onFileChange,
               })
             }
             title="Reinstall & Restart WebContainer"
-            disabled={Object.keys(files).length === 0 || webContainerLoading}
+            disabled={!hasFiles || webContainerLoading || isGenerating}
           >
             <RefreshCw
-              className={`w-3.5 h-3.5 ${effectiveStatus === 'installing' || effectiveStatus === 'booting' ? 'animate-spin' : ''}`}
+              className={`w-3.5 h-3.5 ${
+                effectiveStatus === 'installing' || effectiveStatus === 'booting' ? 'animate-spin' : ''
+              }`}
             />
           </Button>
           {runtime.url && (
@@ -158,7 +183,7 @@ export function WebContainerPreview({
               variant="ghost"
               size="sm"
               className="h-7 w-7 p-0"
-              onClick={() => window.open(runtime.url!, '_blank')}
+              onClick={() => window.open(runtime.url!, '_blank', 'noopener,noreferrer')}
               title="Open preview in new tab"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -191,7 +216,26 @@ export function WebContainerPreview({
       )}
 
       <div className="flex-1 bg-white overflow-hidden">
-        {runtime.url && !effectiveError ? (
+        {isGenerating && !runtime.url ? (
+          <div className="h-full flex items-center justify-center bg-background text-muted-foreground p-6">
+            <div className="text-center space-y-3 max-w-sm">
+              <Loader2 className="h-7 w-7 mx-auto animate-spin text-primary" />
+              <p className="text-sm font-medium text-foreground">
+                Writing code — WebContainer paused
+              </p>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                WebContainer will install dependencies and start automatically once the assistant finishes writing files. Use Instant Preview to watch live progress while generating.
+              </p>
+              {onSwitchToInstant && (
+                <div className="pt-1">
+                  <Button size="sm" variant="outline" onClick={onSwitchToInstant}>
+                    Switch to Instant Preview
+                  </Button>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : runtime.url && !effectiveError ? (
           <iframe
             key={`${runtime.url}-${runtime.reloadToken}`}
             src={runtime.url}
@@ -202,7 +246,10 @@ export function WebContainerPreview({
         ) : (
           <div className="h-full flex items-center justify-center bg-background text-muted-foreground p-6">
             <div className="text-center space-y-3 max-w-sm">
-              {(webContainerLoading || effectiveStatus === 'booting' || effectiveStatus === 'installing' || effectiveStatus === 'running') && (
+              {(webContainerLoading ||
+                effectiveStatus === 'booting' ||
+                effectiveStatus === 'installing' ||
+                effectiveStatus === 'running') && (
                 <Loader2 className="h-7 w-7 mx-auto animate-spin text-primary" />
               )}
               {effectiveStatus === 'error' && <AlertCircle className="h-7 w-7 mx-auto text-destructive" />}
@@ -211,32 +258,33 @@ export function WebContainerPreview({
                 {webContainerLoading || effectiveStatus === 'booting'
                   ? 'Initializing WebContainer...'
                   : effectiveStatus === 'installing'
-                  ? 'Installing npm dependencies...'
-                  : effectiveStatus === 'running'
-                  ? 'Starting development server...'
-                  : effectiveStatus === 'error'
-                  ? 'WebContainer encountered an error'
-                  : 'WebContainer Ready'}
+                    ? 'Installing npm dependencies...'
+                    : effectiveStatus === 'running'
+                      ? 'Starting development server...'
+                      : effectiveStatus === 'error'
+                        ? 'WebContainer encountered an error'
+                        : 'WebContainer Ready'}
               </p>
               <p className="text-xs text-muted-foreground">
                 {effectiveStatus === 'idle' && !webContainerLoading
                   ? 'Click Run or switch to Instant Preview for immediate rendering.'
-                  : 'Running AI shell commands automatically. Live logs appear in the Terminal.'}
+                  : 'Running project setup automatically. Live logs appear in the Terminal.'}
               </p>
               {effectiveStatus === 'idle' && !webContainerLoading && (
                 <div className="flex items-center justify-center gap-2 pt-1">
                   <Button
                     size="sm"
                     onClick={() =>
-                      ensureWebContainerRunning({
+                      void ensureWebContainerRunning({
                         files,
                         shellCommands,
                         shellBatchId,
+                        aiBatchId,
                         forceRestart: true,
                         onFileChange,
                       })
                     }
-                    disabled={Object.keys(files).length === 0}
+                    disabled={!hasFiles}
                   >
                     <Play className="w-3.5 h-3.5 mr-1.5" />
                     Run Container

@@ -25,6 +25,7 @@ interface CodeEditorProps {
   shellCommands?: string[];
   shellBatchId?: number;
   aiBatchId?: number;
+  isGenerating?: boolean;
   webContainer?: WebContainer;
   webContainerLoading?: boolean;
   webContainerError?: Error | null;
@@ -41,6 +42,7 @@ export function CodeEditor({
   shellCommands = [],
   shellBatchId = 0,
   aiBatchId = 0,
+  isGenerating = false,
   webContainer,
   webContainerLoading = false,
   webContainerError = null,
@@ -185,6 +187,7 @@ export function CodeEditor({
             shellCommands={shellCommands}
             shellBatchId={shellBatchId}
             aiBatchId={aiBatchId}
+            isGenerating={isGenerating}
             headerLeft={previewEngineToggle}
             onFileChange={onFileChange}
             onStatusChange={setPreviewStatus}

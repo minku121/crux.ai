@@ -239,7 +239,7 @@ function buildResumeInstruction(
       ? checkpoint.completedFilePaths.map((p) => `- ${p}`).join('\n')
       : '(none completed yet)';
 
-  const interruptedSection = checkpoint.incompleteAction
+    const interruptedSection = checkpoint.incompleteAction
     ? `\nInterrupted action in progress:\n- type: ${checkpoint.incompleteAction.type}${
         checkpoint.incompleteAction.filePath ? `\n- filePath: ${checkpoint.incompleteAction.filePath}` : ''
       }\nTail of partial content already drafted before interruption:\n\`\`\`\n${checkpoint.incompleteAction.snippet}\n\`\`\`\nPlease write the complete, valid version of that interrupted file (if needed) along with all remaining files.`
@@ -265,10 +265,10 @@ ${interruptedSection}
 INSTRUCTIONS FOR THIS CONTINUATION PASS:
 1. Do NOT regenerate already-completed files unless a fix/update is strictly required (for example wiring imports to new components).
 2. Divide any large remaining UI or logic into clean, focused files so generation finishes reliably without timing out.
-3. Wrap ONLY the remaining/updated <boltAction> blocks inside a single <boltArtifact id="project-update" title="${
+3. Wrap ONLY the remaining/updated <cruxAction> blocks inside a single <cruxArtifact id="project-update" title="${
     checkpoint.title || 'Project Continuation'
-  }" stack="${checkpoint.stack || stack}">...</boltArtifact>.
-4. Close every <boltAction> and close </boltArtifact>, followed by a short summary.`;
+  }" stack="${checkpoint.stack || stack}">...</cruxArtifact>.
+4. Close every <cruxAction> and close </cruxArtifact>, followed by a short summary.`;
 }
 
 const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
@@ -429,7 +429,7 @@ async function resolveImageActionsInText(
   imgbbKey: string,
   onDecision?: (label: string, detail?: string) => void
 ): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
-  const imageTagRegex = /<boltAction\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  const imageTagRegex = /<(?:crux|bolt)Action\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
   const matches = Array.from(rawText.matchAll(imageTagRegex));
   if (matches.length === 0) return { text: rawText, hostedLinks: [] };
 
@@ -457,7 +457,7 @@ async function resolveImageActionsInText(
       }
     }
 
-    const replacement = `<boltAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</boltAction>`;
+    const replacement = `<cruxAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</cruxAction>`;
     updated = updated.replace(fullTag, replacement);
   }
 
@@ -468,37 +468,38 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   switch (stack) {
     case 'html':
       return `TARGET STACK: Vanilla HTML + CSS + JavaScript ONLY.
-- Set stack="html" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="html">.
+- Set stack="html" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="html">.
 - Do NOT use React, Vite, TypeScript, JSX, or npm/package.json.
 - Generate clean, self-contained vanilla files: index.html, styles.css, script.js (linked via <link rel="stylesheet" href="styles.css"> and <script src="script.js"></script>).`;
 
     case 'react':
       return `TARGET STACK: React + Vite + TypeScript + Tailwind CSS.
-- Set stack="react" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="react">.
+- Set stack="react" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="react">.
 - Use React 18 functional components, Tailwind CSS classes, and lucide-react icons.
-- Use ONLY real, verified npm version ranges in package.json (for example: "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^0.454.0", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "tailwindcss": "^3.4.1", "postcss": "^8.4.35", "autoprefixer": "^10.4.18", "typescript": "^5.5.3"). NEVER guess nonexistent patch versions like .12 on @types/react-dom.
+- Use ONLY real, verified npm version ranges in package.json (for example: "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^0.454.0", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "tailwindcss": "^3.4.14", "postcss": "^8.4.47", "autoprefixer": "^10.4.20", "typescript": "^5.5.3"). NEVER guess nonexistent patch versions like .12 on @types/react-dom.
+- ALWAYS include postcss.config.js, tailwind.config.js (with content covering ./index.html and ./src/**/*.{js,ts,jsx,tsx}), src/index.css (@tailwind base; @tailwind components; @tailwind utilities;), and import './index.css' in src/main.tsx so styles work in WebContainer.
 - Include package.json ("scripts": { "dev": "vite --host", "build": "vite build" }), vite.config.ts, index.html, src/main.tsx, src/index.css, and src/App.tsx (plus modular src/components/* files).
 - Include clean shell commands at the end:
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm run dev</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm run dev</cruxAction>`;
 
     case 'nextjs':
       return `TARGET STACK: Next.js (App Router) + TypeScript + Tailwind CSS.
-- Set stack="nextjs" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="nextjs">.
-- Include package.json (with next, react, react-dom, tailwindcss, lucide-react, "scripts": { "dev": "next dev", "build": "next build", "start": "next start" }), app/layout.tsx, app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
+- Set stack="nextjs" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="nextjs">.
+- Include package.json (with next, react, react-dom, "tailwindcss": "^3.4.14", "postcss": "^8.4.47", "autoprefixer": "^10.4.20", lucide-react, "scripts": { "dev": "next dev", "build": "next build", "start": "next start" }), postcss.config.js, tailwind.config.js, app/layout.tsx (importing './globals.css'), app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
 - Mark interactive client components with 'use client'; at the top.
 - Include clean shell commands:
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm run dev</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm run dev</cruxAction>`;
 
     case 'node':
       return `TARGET STACK: Node.js (+ Express if web/API server).
-- Set stack="node" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="node">.
+- Set stack="node" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="node">.
 - Use pure-JS packages compatible with WebContainer (e.g., express, cors, uuid — NEVER sqlite3/bcrypt/sharp native bindings).
 - Include package.json with dependencies and "scripts": { "dev": "node server.js", "start": "node server.js" }, plus server.js (or index.js), and public/index.html if the app has a web frontend.
 - ALWAYS include explicit shell commands at the end (one command per tag):
-  <boltAction type="shell">npm install</boltAction>
-  <boltAction type="shell">npm start</boltAction>`;
+  <cruxAction type="shell">npm install</cruxAction>
+  <cruxAction type="shell">npm start</cruxAction>`;
 
     case 'auto':
     default:
@@ -509,8 +510,8 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   - Choose "nextjs" (Next.js App Router + Tailwind) when the user asks for Next.js, multi-page SSR/App Router apps, or full-stack React with API routes.
   - Choose "node" (Node.js / Express) when the user asks for a backend server, REST API, CLI tool, or Node.js script (include public/index.html if a UI is helpful).
 - If the user is asking for an incremental change to the existing <current_workspace_files>, keep the existing stack unless they ask to switch.
-- ALWAYS declare your chosen stack on the opening tag: <boltArtifact id="..." title="..." stack="html|react|nextjs|node">.
-- ALWAYS output all root entry files required for your chosen stack AND clean <boltAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
+- ALWAYS declare your chosen stack on the opening tag: <cruxArtifact id="..." title="..." stack="html|react|nextjs|node">.
+- ALWAYS output all root entry files required for your chosen stack (including postcss.config.js + tailwind.config.js + CSS imports when using Tailwind) AND clean <cruxAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
   }
 }
 
@@ -522,13 +523,13 @@ ${BASE_PROMPT}
 ${getStackInstruction(stack)}
 
 CRITICAL RESPONSE RULES:
-- Wrap all generated or updated files and shell commands inside a single <boltArtifact id="project-update" title="..." stack="...">...</boltArtifact>.
-- Every code/text/SVG file must use <boltAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</boltAction>.
-- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <boltAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</boltAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
-- For vector logos, icons, and diagrams, emit <boltAction type="file" filePath="public/logo.svg">...</boltAction> with inline SVG markup.
-- Never put markdown \`\`\` fences inside <boltAction> tags.
+- Wrap all generated or updated files and shell commands inside a single <cruxArtifact id="project-update" title="..." stack="...">...</cruxArtifact>.
+- Every code/text/SVG file must use <cruxAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</cruxAction>.
+- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <cruxAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</cruxAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
+- For vector logos, icons, and diagrams, emit <cruxAction type="file" filePath="public/logo.svg">...</cruxAction> with inline SVG markup.
+- Never put markdown \`\`\` fences inside <cruxAction> tags.
 - Always provide complete, runnable code with no TODOs or truncated placeholders.
-- Keep explanations concise outside the <boltArtifact> tag.`;
+- Keep explanations concise outside the <cruxArtifact> tag.`;
 }
 
 function buildFilesContext(currentFiles?: Record<string, { content: string; language?: string }>): string {
@@ -768,7 +769,7 @@ export async function POST(req: NextRequest) {
 
               const scanDecisions = () => {
                 if (!detectedArtifact) {
-                  const artifactMatch = passText.match(/<boltArtifact\b([^>]*)>/i);
+                  const artifactMatch = passText.match(/<(?:crux|bolt)Artifact\b([^>]*)>/i);
                   if (artifactMatch) {
                     detectedArtifact = true;
                     const attrs = artifactMatch[1];
@@ -781,10 +782,10 @@ export async function POST(req: NextRequest) {
                   }
                 }
 
-                const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
+                const fileRegex = /<(?:crux|bolt)Action\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
                 let match: RegExpExecArray | null;
                 while ((match = fileRegex.exec(passText)) !== null) {
-                  const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
+                  const pathMatch = match[0].match(/(?:filePath|path)=["']([^"']+)["']/i);
                   const filePath = pathMatch?.[1];
                   if (filePath && !seenFiles.has(filePath)) {
                     seenFiles.add(filePath);
@@ -793,10 +794,12 @@ export async function POST(req: NextRequest) {
                   }
                 }
 
-                const shellMatches = passText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
+                const shellMatches = passText.match(
+                  /<(?:crux|bolt)Action\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/(?:crux|bolt)Action>/gi
+                );
                 if (shellMatches && shellMatches.length > seenShellCommands) {
                   for (let s = seenShellCommands; s < shellMatches.length; s++) {
-                    const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
+                    const cmd = shellMatches[s].replace(/<\/?(?:crux|bolt)Action[^>]*>/gi, '').trim();
                     if (cmd) {
                       emitDecision('Queued shell command', cmd);
                     }
@@ -804,9 +807,9 @@ export async function POST(req: NextRequest) {
                   seenShellCommands = shellMatches.length;
                 }
 
-                // Emit incremental partial checkpoints whenever a new </boltAction> closes
+                // Emit incremental partial checkpoints whenever a new </cruxAction> closes
                 const combinedSoFar = accumulatedRaw ? mergeArtifactResponses(accumulatedRaw, passText) : passText;
-                const closedCount = (combinedSoFar.match(/<\/boltAction>/gi) || []).length;
+                const closedCount = (combinedSoFar.match(/<\/(?:crux|bolt)Action>/gi) || []).length;
                 if (closedCount > lastPartialFileCount) {
                   const snap = extractPartialArtifactCheckpoint(combinedSoFar);
                   if (snap.completedFilePaths.length > lastPartialFileCount) {
@@ -927,7 +930,7 @@ export async function POST(req: NextRequest) {
                 while (
                   continues < maxContinues &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-                    (passText.includes('<boltArtifact') && !passText.includes('</boltArtifact>')))
+                    (/<(?:crux|bolt)Artifact\b/i.test(passText) && !/<\/(?:crux|bolt)Artifact>/i.test(passText)))
                 ) {
                   emitDecision('Continuing output', `pass ${continues + 2}`);
                   const prevLen = passText.length;
@@ -1130,7 +1133,7 @@ export async function POST(req: NextRequest) {
         while (
           continues < maxContinues &&
           (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-            (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
+            (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
         ) {
           result = await chat.sendMessage(CONTINUE_PROMPT);
           response = result.response;

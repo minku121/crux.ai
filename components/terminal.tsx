@@ -8,6 +8,9 @@ import {
   fixPackageJsonForETarget,
   getSharedWebContainer,
   isSpinnerChunk,
+  registerExternalServerProcess,
+  stopWebContainerServer,
+  subscribeWebContainerRuntime,
   syncFilesToWebContainer,
   splitCommandArgs,
   stripAnsi,
@@ -58,8 +61,20 @@ export function Terminal({
   const terminalRef = useRef<HTMLDivElement>(null);
   const syncedLogCountRef = useRef(0);
   const activeProcessRef = useRef<WebContainerProcess | null>(null);
-  const serverListenerBoundRef = useRef(false);
+  const lastNotifiedUrlRef = useRef<string | null>(null);
   const lastAutoBatchRef = useRef(0);
+
+  useEffect(() => {
+    return subscribeWebContainerRuntime((next) => {
+      if (activeProcessRef.current && next.url && next.url !== lastNotifiedUrlRef.current) {
+        lastNotifiedUrlRef.current = next.url;
+        onServerReady?.(next.url);
+      }
+      if (!next.url) {
+        lastNotifiedUrlRef.current = null;
+      }
+    });
+  }, [onServerReady]);
 
   const appendOutputToEntry = useCallback((entryId: string, chunk: string) => {
     const cleaned = stripAnsi(chunk);
@@ -97,6 +112,7 @@ export function Terminal({
         // Ignore kill error
       }
       activeProcessRef.current = null;
+      registerExternalServerProcess(null);
       setIsRunning(false);
     }
   }, []);
@@ -121,14 +137,6 @@ export function Terminal({
       try {
         const wc = await getSharedWebContainer();
 
-        if (!serverListenerBoundRef.current) {
-          serverListenerBoundRef.current = true;
-          wc.on('server-ready', (_port, serverUrl) => {
-            const finalUrl = serverUrl.startsWith('http') ? serverUrl : `http://${serverUrl}`;
-            onServerReady?.(finalUrl);
-          });
-        }
-
         if (Object.keys(filesSnapshot).length > 0) {
           await syncFilesToWebContainer(wc, filesSnapshot);
         }
@@ -146,7 +154,17 @@ export function Terminal({
 
           const [bin, ...args] = parts;
           const isNpmInstall = bin === 'npm' && (args[0] === 'install' || args[0] === 'i');
+          const isLikelyServer =
+            (bin === 'npm' &&
+              (args[0] === 'start' ||
+                (args[0] === 'run' && (args[1] === 'dev' || args[1] === 'start' || args[1] === 'preview')))) ||
+            (bin === 'node' && Boolean(args[0]) && !args[0].startsWith('-')) ||
+            (bin === 'npx' && (args.includes('vite') || args.includes('next')));
           const maxAttempts = isNpmInstall ? 3 : 1;
+
+          if (isLikelyServer) {
+            await stopWebContainerServer();
+          }
 
           for (let attempt = 0; attempt < maxAttempts; attempt++) {
             const effectiveArgs =
@@ -157,6 +175,9 @@ export function Terminal({
               env: { NODE_ENV: 'development' },
             });
             activeProcessRef.current = proc;
+            if (isLikelyServer) {
+              registerExternalServerProcess(proc);
+            }
 
             const streamPromise = proc.output.pipeTo(
               new WritableStream({
@@ -170,6 +191,9 @@ export function Terminal({
             const exitCode = await proc.exit;
             await streamPromise.catch(() => {});
             activeProcessRef.current = null;
+            if (isLikelyServer) {
+              registerExternalServerProcess(null);
+            }
             finalExitCode = exitCode;
 
             if (exitCode === 0) break;
