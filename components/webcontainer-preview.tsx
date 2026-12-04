@@ -190,6 +190,7 @@ export function WebContainerPreview({
       <div className="flex-1 bg-white overflow-hidden">
         {runtime.url && !effectiveError ? (
           <iframe
+            key={`${runtime.url}-${runtime.reloadToken}`}
             src={runtime.url}
             className="w-full h-full border-0"
             allow="cross-origin-isolated; accelerometer; camera; encrypted-media; geolocation; gyroscope; microphone; midi; payment; usb; xr-spatial-tracking"

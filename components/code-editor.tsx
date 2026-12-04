@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { WebContainer } from '@webcontainer/api';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { MonacoEditor } from '@/components/monaco-editor';
@@ -51,7 +51,9 @@ export function CodeEditor({
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus>('idle');
   const [webContainerLogs, setWebContainerLogs] = useState<string[]>([]);
   const [manualRunBatchId, setManualRunBatchId] = useState(0);
+  const [terminalAutoSync, setTerminalAutoSync] = useState(false);
   const [svgShowSource, setSvgShowSource] = useState(false);
+  const lastTerminalBatchRef = useRef(0);
 
   useEffect(() => {
     setSvgShowSource(false);
@@ -69,6 +71,18 @@ export function CodeEditor({
   const hasFiles = Object.keys(files).length > 0;
   const isWebContainerActive =
     previewEngine === 'webcontainer' && (viewMode === 'split' || viewMode === 'preview');
+
+  useEffect(() => {
+    if (
+      terminalAutoSync &&
+      !isWebContainerActive &&
+      shellBatchId > lastTerminalBatchRef.current &&
+      shellCommands.length > 0
+    ) {
+      lastTerminalBatchRef.current = shellBatchId;
+      setManualRunBatchId((prev) => Math.max(prev, shellBatchId) + 1);
+    }
+  }, [shellBatchId, shellCommands, terminalAutoSync, isWebContainerActive]);
 
   const getPreviewStatusColor = (status: PreviewStatus) => {
     switch (status) {
@@ -283,7 +297,11 @@ export function CodeEditor({
                       variant="ghost"
                       size="sm"
                       className="h-5 px-2 text-[11px] gap-1"
-                      onClick={() => setManualRunBatchId((id) => Math.max(id, shellBatchId) + 1)}
+                      onClick={() => {
+                        setTerminalAutoSync(true);
+                        lastTerminalBatchRef.current = Math.max(lastTerminalBatchRef.current, shellBatchId);
+                        setManualRunBatchId((id) => Math.max(id, shellBatchId) + 1);
+                      }}
                       title={`Run: ${shellCommands.join(' && ')}`}
                     >
                       <Play className="h-2.5 w-2.5" />

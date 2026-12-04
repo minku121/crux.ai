@@ -15,6 +15,16 @@ export interface WebContainerRuntimeState {
   appType: AppType;
   error: string | null;
   logs: string[];
+  reloadToken: number;
+}
+
+export interface EnsureWebContainerOptions {
+  files: ProjectFiles;
+  shellCommands?: string[];
+  shellBatchId?: number;
+  forceRestart?: boolean;
+  forceInstall?: boolean;
+  onFileChange?: (path: string, content: string) => void;
 }
 
 type StateListener = (state: WebContainerRuntimeState) => void;
@@ -25,6 +35,7 @@ interface GlobalWebContainerStore {
   listenersBound: boolean;
   activeProcess: WebContainerProcess | null;
   isStarting: boolean;
+  pendingRunOpts: EnsureWebContainerOptions | null;
   installedDepsSig: string | null;
   lastHandledBatchId: number;
   lastSyncedFiles: ProjectFiles;
@@ -45,6 +56,7 @@ function getStore(): GlobalWebContainerStore {
       listenersBound: false,
       activeProcess: null,
       isStarting: false,
+      pendingRunOpts: null,
       installedDepsSig: null,
       lastHandledBatchId: 0,
       lastSyncedFiles: {},
@@ -57,10 +69,20 @@ function getStore(): GlobalWebContainerStore {
         appType: null,
         error: null,
         logs: [],
+        reloadToken: 0,
       },
     };
   }
   return g[GLOBAL_STORE_KEY]!;
+}
+
+export function isWebContainerStarting(): boolean {
+  return getStore().isStarting;
+}
+
+export function bumpWebContainerReload(): void {
+  const store = getStore();
+  setRuntimeState({ reloadToken: store.runtimeState.reloadToken + 1 });
 }
 
 function emitState() {
@@ -108,7 +130,13 @@ export function subscribeWebContainerRuntime(listener: StateListener): () => voi
 }
 
 export function setExternalServerUrl(serverUrl: string) {
-  setRuntimeState({ url: serverUrl, status: 'running', error: null });
+  const store = getStore();
+  setRuntimeState({
+    url: serverUrl,
+    status: 'running',
+    error: null,
+    reloadToken: store.runtimeState.reloadToken + 1,
+  });
 }
 
 function bindWebContainerEvents(wc: WebContainer) {
@@ -234,6 +262,8 @@ export function convertFilesToTree(filesObj: ProjectFiles): Record<string, any> 
 
 export async function syncFilesToWebContainer(wc: WebContainer, filesObj: ProjectFiles): Promise<void> {
   const store = getStore();
+  if (store.isStarting) return;
+
   if (Object.keys(store.lastSyncedFiles).length === 0) {
     const tree = convertFilesToTree(filesObj);
     if (Object.keys(tree).length > 0) {
@@ -243,7 +273,14 @@ export async function syncFilesToWebContainer(wc: WebContainer, filesObj: Projec
     return;
   }
 
-  await reconcileFilesToWebContainer(filesObj);
+  const { changedPaths, deletedPaths } = await reconcileFilesToWebContainer(filesObj);
+  if (
+    store.activeProjectStack === 'html' &&
+    store.runtimeState.url &&
+    (changedPaths.length > 0 || deletedPaths.length > 0)
+  ) {
+    bumpWebContainerReload();
+  }
 }
 
 /**
@@ -385,12 +422,13 @@ export async function resetWebContainerSession(): Promise<void> {
       }
     }
   }
+  store.pendingRunOpts = null;
   store.installedDepsSig = null;
   store.lastHandledBatchId = 0;
   store.lastSyncedFiles = {};
   store.activeProjectStack = null;
   store.pendingBackendRestart = false;
-  setRuntimeState({ status: 'idle', url: null, appType: null, error: null });
+  setRuntimeState({ status: 'idle', url: null, appType: null, error: null, reloadToken: 0 });
 }
 
 async function runNpmInstallWithRetry(
@@ -563,14 +601,7 @@ function buildCommandPlan(
   return { plan, hasCustomNonServerCommands: false };
 }
 
-export async function ensureWebContainerRunning(opts: {
-  files: ProjectFiles;
-  shellCommands?: string[];
-  shellBatchId?: number;
-  forceRestart?: boolean;
-  forceInstall?: boolean;
-  onFileChange?: (path: string, content: string) => void;
-}): Promise<void> {
+export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions): Promise<void> {
   const {
     files,
     shellCommands = [],
@@ -581,24 +612,46 @@ export async function ensureWebContainerRunning(opts: {
   } = opts;
 
   const store = getStore();
-  if (store.isStarting || Object.keys(files).length === 0) return;
+  if (Object.keys(files).length === 0) return;
+
+  if (store.isStarting) {
+    const prevPending = store.pendingRunOpts;
+    store.pendingRunOpts = {
+      ...opts,
+      shellBatchId: Math.max(prevPending?.shellBatchId || 0, shellBatchId),
+      forceRestart: Boolean(prevPending?.forceRestart || forceRestart),
+      forceInstall: Boolean(prevPending?.forceInstall || forceInstall),
+    };
+    return;
+  }
 
   const detected = detectAppType(files);
   const depsSig = getDependencySignature(files);
   const depsChanged = store.installedDepsSig !== null && store.installedDepsSig !== depsSig;
   const stackChanged = store.activeProjectStack !== null && detected !== store.activeProjectStack;
+  const hasNewShellBatch = shellBatchId > store.lastHandledBatchId && shellCommands.length > 0;
   const isAlreadyRunning = Boolean(
     store.activeProcess && (store.runtimeState.status === 'running' || store.runtimeState.url)
   );
+  const isExternalServerRunning = Boolean(
+    !store.activeProcess && store.runtimeState.url && store.runtimeState.status === 'running'
+  );
 
-  if (isAlreadyRunning && !forceRestart && !forceInstall && !depsChanged && !stackChanged) {
+  if ((isAlreadyRunning || isExternalServerRunning) && !forceRestart && !forceInstall && !depsChanged && !stackChanged) {
     const { changedPaths, deletedPaths, backendCodeChanged } = await reconcileFilesToWebContainer(files);
     const { hasCustomNonServerCommands } = buildCommandPlan(files, detected, shellCommands, false);
 
-    if (!backendCodeChanged && !(shellBatchId > store.lastHandledBatchId && hasCustomNonServerCommands)) {
+    if (!backendCodeChanged && !(hasNewShellBatch && hasCustomNonServerCommands)) {
       store.lastHandledBatchId = Math.max(store.lastHandledBatchId, shellBatchId);
-      if (changedPaths.length > 0 || deletedPaths.length > 0) {
+      const hasFileDelta = changedPaths.length > 0 || deletedPaths.length > 0;
+      if (hasFileDelta) {
         appendRuntimeLog(`Synced ${changedPaths.length + deletedPaths.length} file change(s) to running container.`);
+      }
+      if (
+        (store.activeProjectStack === 'html' && hasFileDelta) ||
+        (hasNewShellBatch && (hasFileDelta || store.runtimeState.url))
+      ) {
+        bumpWebContainerReload();
       }
       return;
     }
@@ -620,7 +673,16 @@ export async function ensureWebContainerRunning(opts: {
     }
     store.activeProjectStack = detected;
 
-    await syncFilesToWebContainer(wc, files);
+    // Ensure latest file snapshot is synced to WebContainer FS cleanly (even if lastSyncedFiles existed)
+    if (Object.keys(store.lastSyncedFiles).length === 0) {
+      const tree = convertFilesToTree(files);
+      if (Object.keys(tree).length > 0) {
+        await wc.mount(tree);
+      }
+      store.lastSyncedFiles = files;
+    } else {
+      await reconcileFilesToWebContainer(files);
+    }
     appendRuntimeLog(`Mounted project files (${detected.toUpperCase()}).`);
 
     const { plan } = buildCommandPlan(files, detected, shellCommands, forceInstall);
@@ -686,6 +748,11 @@ export async function ensureWebContainerRunning(opts: {
     appendRuntimeLog(`Error: ${msg}`);
   } finally {
     store.isStarting = false;
+    const queued = store.pendingRunOpts;
+    store.pendingRunOpts = null;
+    if (queued) {
+      void ensureWebContainerRunning(queued);
+    }
   }
 }
 

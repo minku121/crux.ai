@@ -147,31 +147,37 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
     }
 
     const inlinedJsPaths = new Set<string>();
-    html = html.replace(/<script[^>]*src=["']([^"']+)["'][^>]*><\/script>/gi, (full, src) => {
+    html = html.replace(/<script\b([^>]*)src=["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (full, before, src, after) => {
       if (/^https?:\/\//i.test(src)) return full;
       const cleanPath = src.replace(/^\.?\//, '');
       if (files[cleanPath]) {
         inlinedJsPaths.add(cleanPath);
-        return `<script>\n${files[cleanPath].content}\n</script>`;
+        const attrs = `${before} ${after}`;
+        const isModule = /\btype=["']module["']/i.test(attrs);
+        return `<script${isModule ? ' type="module"' : ''}>\n${files[cleanPath].content}\n</script>`;
       }
       return full;
     });
 
-    const remainingJs = Object.entries(files)
+    const remainingJsTags = Object.entries(files)
       .filter(
         ([path]) =>
           (path.endsWith('.js') || path.endsWith('.mjs')) &&
           !inlinedJsPaths.has(path) &&
-          !path.endsWith('.config.js')
+          !path.endsWith('.config.js') &&
+          !path.endsWith('.config.mjs')
       )
-      .map(([, f]) => f.content)
+      .map(([, f]) => {
+        const isModule = /\b(?:import|export)\s+/.test(f.content);
+        return `<script${isModule ? ' type="module"' : ''}>\n${f.content}\n</script>`;
+      })
       .join('\n');
 
-    if (remainingJs) {
+    if (remainingJsTags) {
       if (html.includes('</body>')) {
-        html = html.replace('</body>', `<script>\n${remainingJs}\n</script></body>`);
+        html = html.replace('</body>', `${remainingJsTags}</body>`);
       } else {
-        html += `<script>\n${remainingJs}\n</script>`;
+        html += remainingJsTags;
       }
     }
 
@@ -223,7 +229,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       continue;
     }
 
-    if (/\.(tsx|ts|jsx|js)$/.test(path)) {
+    if (/\.(tsx|ts|jsx|js|mjs)$/.test(path)) {
       sourceFiles[path] = file.content;
       try {
         const cleaned = file.content.replace(/^(['"])use (?:client|server)\1;?\s*/m, '');
@@ -339,6 +345,12 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   const serializedExtraImports = JSON.stringify(extraImports);
   const targetEntry = JSON.stringify(entryFile || '');
   const targetApp = JSON.stringify(appFile || '');
+  const preferEntry = Boolean(
+    entryFile &&
+      sourceFiles[entryFile] &&
+      /(?:Provider|Router|StrictMode)\b/.test(sourceFiles[entryFile]) &&
+      /createRoot|ReactDOM\.render/.test(sourceFiles[entryFile])
+  );
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -513,10 +525,13 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         const moduleCache = {};
 
         function resolveFilePath(fromPath, request) {
-          let candidate = request;
+          const candidateList = [];
           if (request.startsWith('@/')) {
             const stripped = request.slice(2);
-            candidate = Object.keys(modules).some((k) => k.startsWith('src/')) ? 'src/' + stripped : stripped;
+            candidateList.push('src/' + stripped, stripped);
+          } else if (request.startsWith('/')) {
+            const stripped = request.slice(1);
+            candidateList.push(stripped, 'src/' + stripped);
           } else if (request.startsWith('.')) {
             const baseParts = fromPath.split('/').slice(0, -1);
             for (const part of request.split('/')) {
@@ -524,25 +539,31 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
               if (part === '..') baseParts.pop();
               else baseParts.push(part);
             }
-            candidate = baseParts.join('/');
+            candidateList.push(baseParts.join('/'));
+          } else {
+            candidateList.push(request);
           }
 
-          const tries = [
-            candidate,
-            candidate + '.tsx',
-            candidate + '.ts',
-            candidate + '.jsx',
-            candidate + '.js',
-            candidate + '.json',
-            candidate + '/index.tsx',
-            candidate + '/index.ts',
-            candidate + '/index.jsx',
-            candidate + '/index.js',
-          ];
+          for (const candidate of candidateList) {
+            const tries = [
+              candidate,
+              candidate + '.tsx',
+              candidate + '.ts',
+              candidate + '.jsx',
+              candidate + '.js',
+              candidate + '.mjs',
+              candidate + '.json',
+              candidate + '/index.tsx',
+              candidate + '/index.ts',
+              candidate + '/index.jsx',
+              candidate + '/index.js',
+              candidate + '/index.mjs',
+            ];
 
-          for (const t of tries) {
-            if (Object.prototype.hasOwnProperty.call(modules, t) || Object.prototype.hasOwnProperty.call(jsonFiles, t)) {
-              return t;
+            for (const t of tries) {
+              if (Object.prototype.hasOwnProperty.call(modules, t) || Object.prototype.hasOwnProperty.call(jsonFiles, t)) {
+                return t;
+              }
             }
           }
           return null;
@@ -603,15 +624,26 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
 
         const entry = ${targetEntry};
         const app = ${targetApp};
+        const preferEntry = ${preferEntry ? 'true' : 'false'};
+        const rootEl = document.getElementById('root');
 
-        if (app && modules[app]) {
+        let renderedByEntry = false;
+        if (preferEntry && entry && modules[entry]) {
+          try {
+            loadModule(entry);
+            renderedByEntry = true;
+          } catch (entryErr) {
+            if (!app || !modules[app]) throw entryErr;
+          }
+        }
+
+        if (!renderedByEntry && app && modules[app]) {
           const appExports = loadModule(app);
           const AppComponent = appExports.default || appExports.App || Object.values(appExports)[0];
-          const rootEl = document.getElementById('root');
           if (rootEl && AppComponent) {
             ReactDOMClient.createRoot(rootEl).render(React.createElement(AppComponent));
           }
-        } else if (entry && modules[entry]) {
+        } else if (!renderedByEntry && entry && modules[entry]) {
           loadModule(entry);
         }
       } catch (err) {
@@ -640,7 +672,7 @@ export function Preview({ files, headerLeft }: PreviewProps) {
   useEffect(() => {
     const timer = setTimeout(() => {
       generatePreview();
-    }, 250);
+    }, 150);
     return () => clearTimeout(timer);
   }, [generatePreview]);
 
