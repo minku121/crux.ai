@@ -292,6 +292,150 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
   };
 }
 
+export interface IncompleteActionInfo {
+  type: string;
+  filePath?: string;
+  snippet: string;
+}
+
+export interface PartialArtifactCheckpoint {
+  completedFiles: ProjectFiles;
+  completedFilePaths: string[];
+  completedShellCommands: string[];
+  completedRawPrefix: string;
+  incompleteAction: IncompleteActionInfo | null;
+  hasArtifactTag: boolean;
+  isCompleteArtifact: boolean;
+  title?: string;
+  stack?: ConcreteStack;
+}
+
+export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtifactCheckpoint {
+  const raw = rawInput || '';
+  const openArtifactMatch = raw.match(/<boltArtifact\b[^>]*>/i);
+  const hasArtifactTag = Boolean(openArtifactMatch);
+  const hasClosedArtifact = /<\/boltArtifact>/i.test(raw);
+
+  const actionMatches = Array.from(raw.matchAll(/<boltAction\b([^>]*)>[\s\S]*?<\/boltAction>/gi));
+  let completedRawPrefix = '';
+  let trailing = '';
+
+  if (actionMatches.length > 0) {
+    const lastMatch = actionMatches[actionMatches.length - 1];
+    const lastEnd = (lastMatch.index ?? 0) + lastMatch[0].length;
+    completedRawPrefix = raw.slice(0, lastEnd);
+    trailing = raw.slice(lastEnd);
+
+    if (hasClosedArtifact && /<\/boltArtifact>/i.test(trailing)) {
+      const closedIdx = raw.search(/<\/boltArtifact>/i);
+      const afterClose = raw.slice(closedIdx + '</boltArtifact>'.length);
+      if (!/<boltArtifact\b/i.test(afterClose) && !/<boltAction\b/i.test(afterClose)) {
+        completedRawPrefix = raw;
+        trailing = '';
+      }
+    }
+  } else if (openArtifactMatch && openArtifactMatch.index !== undefined) {
+    const openEnd = openArtifactMatch.index + openArtifactMatch[0].length;
+    completedRawPrefix = raw.slice(0, openEnd);
+    trailing = raw.slice(openEnd);
+  } else {
+    completedRawPrefix = raw;
+  }
+
+  let incompleteAction: IncompleteActionInfo | null = null;
+  if (trailing) {
+    const unclosedMatch = trailing.match(/<boltAction\b([^>]*)>([\s\S]*)$/i);
+    if (unclosedMatch) {
+      const attrs = unclosedMatch[1] || '';
+      const body = unclosedMatch[2] || '';
+      const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
+      const filePathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+      incompleteAction = {
+        type: (typeMatch?.[1] || 'file').toLowerCase(),
+        filePath: filePathMatch?.[1] ? normalizeFilePath(filePathMatch[1]) : undefined,
+        snippet: body.length > 2500 ? body.slice(-2500) : body,
+      };
+    }
+  }
+
+  // Avoid triggering fenced HTML fallback on an incomplete <boltArtifact> header alone
+  const parsed =
+    hasArtifactTag && actionMatches.length === 0
+      ? {
+          files: {},
+          shellCommands: [],
+          summaryText: '',
+          title: openArtifactMatch?.[0].match(/\btitle=["']([^"']+)["']/i)?.[1],
+          stack: normalizeStackName(openArtifactMatch?.[0].match(/\bstack=["']([^"']+)["']/i)?.[1]),
+        }
+      : parseBoltArtifactResponse(completedRawPrefix);
+
+  const completedFilePaths = Object.keys(parsed.files);
+  const isCompleteArtifact =
+    !incompleteAction &&
+    ((hasArtifactTag && hasClosedArtifact && /<\/boltArtifact>\s*[\s\S]*$/i.test(raw)) ||
+      (!hasArtifactTag && !/<boltAction\b/i.test(raw) && raw.trim().length > 0));
+
+  return {
+    completedFiles: parsed.files,
+    completedFilePaths,
+    completedShellCommands: parsed.shellCommands,
+    completedRawPrefix,
+    incompleteAction,
+    hasArtifactTag,
+    isCompleteArtifact,
+    title: parsed.title,
+    stack: parsed.stack,
+  };
+}
+
+export function mergeArtifactResponses(baseRaw: string, continuationRaw: string): string {
+  const base = (baseRaw || '').trim();
+  const cont = (continuationRaw || '').trim();
+  if (!base) return cont;
+  if (!cont) return base;
+
+  const baseCheckpoint = extractPartialArtifactCheckpoint(base);
+  const contOpenMatch = cont.match(/<boltArtifact\b[^>]*>/i);
+
+  if (baseCheckpoint.hasArtifactTag) {
+    let basePrefix = baseCheckpoint.completedRawPrefix.replace(/<\/boltArtifact>[\s\S]*$/i, '').trimEnd();
+    if (!/<boltArtifact\b/i.test(basePrefix) && contOpenMatch) {
+      basePrefix = `${basePrefix}\n${contOpenMatch[0]}`.trim();
+    }
+
+    let contBody = cont;
+    let postSummary = '';
+
+    if (contOpenMatch && contOpenMatch.index !== undefined) {
+      const start = contOpenMatch.index + contOpenMatch[0].length;
+      const rest = cont.slice(start);
+      const closeIdx = rest.search(/<\/boltArtifact>/i);
+      if (closeIdx !== -1) {
+        contBody = rest.slice(0, closeIdx).trim();
+        postSummary = rest.slice(closeIdx + '</boltArtifact>'.length).trim();
+      } else {
+        contBody = rest.trim();
+      }
+    } else {
+      const closeIdx = cont.search(/<\/boltArtifact>/i);
+      if (closeIdx !== -1) {
+        contBody = cont.slice(0, closeIdx).trim();
+        postSummary = cont.slice(closeIdx + '</boltArtifact>'.length).trim();
+      }
+    }
+
+    const contHasClose = /<\/boltArtifact>/i.test(cont);
+    const parts = [basePrefix];
+    if (contBody) parts.push(contBody);
+    if (contHasClose) parts.push('</boltArtifact>');
+    if (postSummary) parts.push('', postSummary);
+    return parts.join('\n');
+  }
+
+  return `${base}\n\n${cont}`;
+}
+
 export function pickPrimaryFile(files: ProjectFiles): string | null {
   const keys = Object.keys(files).filter((k) => !k.endsWith('/.folder') && !k.startsWith('__'));
   if (keys.length === 0) return null;

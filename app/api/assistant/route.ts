@@ -3,11 +3,16 @@ import { NextRequest, NextResponse } from 'next/server';
 import { GoogleGenerativeAI, type Part } from '@google/generative-ai';
 import { deflateSync } from 'zlib';
 import {
+  extractPartialArtifactCheckpoint,
   isDataUrl,
   isRasterImageFile,
+  mergeArtifactResponses,
+  type PartialArtifactCheckpoint,
   type TechStack,
 } from '@/lib/parse-artifact';
 import { uploadBase64ToImgBB } from '@/lib/imgbb';
+
+type WorkspaceFileMap = Record<string, { content: string; language?: string }>;
 
 interface ChatHistoryItem {
   role: 'user' | 'assistant' | 'model';
@@ -29,7 +34,9 @@ interface RequestBody {
   prompt?: string;
   images?: ImageAttachment[];
   history?: ChatHistoryItem[];
-  currentFiles?: Record<string, { content: string; language?: string }>;
+  currentFiles?: WorkspaceFileMap;
+  partialResponse?: string;
+  resumeAttempt?: number;
   stack?: TechStack;
   apiKey?: string;
   imgbbApiKey?: string;
@@ -40,6 +47,9 @@ interface RequestBody {
 type StreamEvent =
   | { type: 'decision'; id: string; label: string; detail?: string }
   | { type: 'progress'; chars: number }
+  | { type: 'heartbeat'; elapsedMs: number }
+  | { type: 'partial'; text: string; completedFilesCount: number; chars: number }
+  | { type: 'retry'; attempt: number; maxAttempts: number; code: string; message: string }
   | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
   | {
       type: 'done';
@@ -48,7 +58,32 @@ type StreamEvent =
       requestedStack: TechStack;
       generatedImageLinks?: HostedImageLink[];
     }
-  | { type: 'error'; error: string; code?: string };
+  | {
+      type: 'error';
+      error: string;
+      code?: string;
+      retryable?: boolean;
+      partialText?: string;
+    };
+
+class StreamStallError extends Error {
+  constructor(message = 'stream_stalled: AI stream paused with no response data') {
+    super(message);
+    this.name = 'StreamStallError';
+  }
+}
+
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'MISSING_API_KEY',
+  'INVALID_API_KEY',
+  'CONTENT_BLOCKED',
+  'REQUEST_TOO_LARGE',
+  'CLIENT_ABORTED',
+]);
+
+const FIRST_CHUNK_TIMEOUT_MS = 38_000;
+const INTER_CHUNK_STALL_TIMEOUT_MS = 22_000;
+const HEARTBEAT_INTERVAL_MS = 4_000;
 
 function isFallbackEligibleError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -65,7 +100,23 @@ function isFallbackEligibleError(err: unknown): boolean {
 }
 
 function classifyError(error: unknown): { message: string; code: string; status: number } {
+  if (error instanceof StreamStallError) {
+    return {
+      message: 'Response paused while generating. Keeping completed code and retrying...',
+      code: 'STREAM_STALLED',
+      status: 504,
+    };
+  }
+
   const raw = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+
+  if (raw.includes('stream_stalled')) {
+    return {
+      message: 'Response paused while generating. Keeping completed code and retrying...',
+      code: 'STREAM_STALLED',
+      status: 504,
+    };
+  }
 
   if (
     raw.includes('api_key_invalid') ||
@@ -104,8 +155,12 @@ function classifyError(error: unknown): { message: string; code: string; status:
     raw.includes('overloaded') ||
     raw.includes('high demand') ||
     raw.includes('timeout') ||
+    raw.includes('timed out') ||
     raw.includes('fetch failed') ||
-    raw.includes('econnreset')
+    raw.includes('econnreset') ||
+    raw.includes('epipe') ||
+    raw.includes('socket') ||
+    raw.includes('network')
   ) {
     return {
       message: 'Crux AI is temporarily busy. Please try again in a few seconds.',
@@ -140,6 +195,80 @@ function classifyError(error: unknown): { message: string; code: string; status:
     code: 'AI_ERROR',
     status: 500,
   };
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function buildRetryNoticeMessage(code: string, completedFileCount: number, attempt: number, maxAttempts: number): string {
+  const savedLabel =
+    completedFileCount > 0
+      ? `Saved ${completedFileCount} completed file${completedFileCount === 1 ? '' : 's'}`
+      : 'Preserving partial progress';
+
+  if (code === 'STREAM_STALLED') {
+    return `AI stream paused with no response — ${savedLabel}. Retrying from checkpoint (${attempt}/${maxAttempts})...`;
+  }
+  if (code === 'RATE_LIMIT') {
+    return `AI rate limit hit — ${savedLabel}. Waiting briefly and continuing (${attempt}/${maxAttempts})...`;
+  }
+  return `AI connection interrupted — ${savedLabel}. Retrying remaining code (${attempt}/${maxAttempts})...`;
+}
+
+function buildResumeInstruction(
+  originalPrompt: string,
+  checkpoint: PartialArtifactCheckpoint,
+  stack: TechStack,
+  filesContextStr: string,
+  hostedUserImages: Array<{ name: string; url: string }>
+): string {
+  const completedList =
+    checkpoint.completedFilePaths.length > 0
+      ? checkpoint.completedFilePaths.map((p) => `- ${p}`).join('\n')
+      : '(none completed yet)';
+
+  const interruptedSection = checkpoint.incompleteAction
+    ? `\nInterrupted action in progress:\n- type: ${checkpoint.incompleteAction.type}${
+        checkpoint.incompleteAction.filePath ? `\n- filePath: ${checkpoint.incompleteAction.filePath}` : ''
+      }\nTail of partial content already drafted before interruption:\n\`\`\`\n${checkpoint.incompleteAction.snippet}\n\`\`\`\nPlease write the complete, valid version of that interrupted file (if needed) along with all remaining files.`
+    : '\nNo incomplete file tail remained; continue with the remaining files and setup steps.';
+
+  const hostedList =
+    hostedUserImages.length > 0
+      ? '\nHosted ImgBB URLs for the attached image(s):\n' +
+        hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n')
+      : '';
+
+  return `${filesContextStr}Requested stack mode: ${stack}${hostedList}
+
+Original user request:
+${originalPrompt}
+
+CONTINUATION / RECOVERY MODE:
+Your earlier generation pass was interrupted before finishing.
+The following completed files have ALREADY been saved into <current_workspace_files>:
+${completedList}
+${interruptedSection}
+
+INSTRUCTIONS FOR THIS CONTINUATION PASS:
+1. Do NOT regenerate already-completed files unless a fix/update is strictly required (for example wiring imports to new components).
+2. Divide any large remaining UI or logic into clean, focused files so generation finishes reliably without timing out.
+3. Wrap ONLY the remaining/updated <boltAction> blocks inside a single <boltArtifact id="project-update" title="${
+    checkpoint.title || 'Project Continuation'
+  }" stack="${checkpoint.stack || stack}">...</boltArtifact>.
+4. Close every <boltAction> and close </boltArtifact>, followed by a short summary.`;
 }
 
 const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
@@ -493,12 +622,44 @@ export async function POST(req: NextRequest) {
     const genAI = new GoogleGenerativeAI(resolvedApiKey);
     const systemInstruction = buildSystemInstruction(stack);
     const formattedHistory = normalizeHistory(body.history);
-    const filesContext = buildFilesContext(body.currentFiles);
+    const initialCheckpoint = body.partialResponse?.trim()
+      ? extractPartialArtifactCheckpoint(body.partialResponse)
+      : null;
+
+    const baseFiles: WorkspaceFileMap = {
+      ...(body.currentFiles || {}),
+      ...(initialCheckpoint?.completedFiles || {}),
+    };
+
     const effectivePrompt =
       prompt ||
       'Implement or replicate the UI, layout, typography, color palette, and interactive behavior shown in the attached reference image(s).';
 
-    const buildUserParts = (hostedUserImages: Array<{ name: string; url: string }>): Array<string | Part> => {
+    const buildUserParts = (
+      hostedUserImages: Array<{ name: string; url: string }>,
+      filesForPrompt: WorkspaceFileMap = baseFiles,
+      checkpoint?: PartialArtifactCheckpoint | null
+    ): Array<string | Part> => {
+      const dynamicFilesContext = buildFilesContext(filesForPrompt);
+      if (checkpoint && (checkpoint.completedFilePaths.length > 0 || checkpoint.incompleteAction || checkpoint.hasArtifactTag)) {
+        const resumeText = buildResumeInstruction(
+          effectivePrompt,
+          checkpoint,
+          stack,
+          dynamicFilesContext,
+          hostedUserImages
+        );
+        return [
+          resumeText,
+          ...validImages.map((img) => ({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.data,
+            },
+          })),
+        ];
+      }
+
       let imageInstruction = '';
       if (validImages.length > 0) {
         const hostedList =
@@ -509,7 +670,7 @@ export async function POST(req: NextRequest) {
             : '';
         imageInstruction = `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully.${hostedList}`;
       }
-      const text = `${filesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+      const text = `${dynamicFilesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
       return [
         text,
         ...validImages.map((img) => ({
@@ -526,16 +687,19 @@ export async function POST(req: NextRequest) {
 
     if (body.stream) {
       const encoder = new TextEncoder();
-      const workspaceFileCount = body.currentFiles
-        ? Object.keys(body.currentFiles).filter(
-            (p) => !p.endsWith('/.folder') && !p.startsWith('__') && !p.includes('node_modules/')
-          ).length
-        : 0;
+      const workspaceFileCount = Object.keys(baseFiles).filter(
+        (p) => !p.endsWith('/.folder') && !p.startsWith('__') && !p.includes('node_modules/')
+      ).length;
 
       const readable = new ReadableStream({
         async start(controller) {
           const emit = (event: StreamEvent) => {
-            controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+            if (req.signal.aborted) return;
+            try {
+              controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+            } catch {
+              // Stream controller already closed
+            }
           };
 
           let decisionSeq = 0;
@@ -544,6 +708,9 @@ export async function POST(req: NextRequest) {
             emit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
           };
 
+          let accumulatedRaw = initialCheckpoint?.completedRawPrefix || '';
+          let workingFiles: WorkspaceFileMap = { ...baseFiles };
+
           try {
             const contextParts = [
               workspaceFileCount > 0 ? `${workspaceFileCount} files` : 'blank workspace',
@@ -551,6 +718,15 @@ export async function POST(req: NextRequest) {
               `mode ${stack}`,
             ].filter(Boolean);
             emitDecision('Prepared workspace context', contextParts.join(' · '));
+
+            if (initialCheckpoint && initialCheckpoint.completedFilePaths.length > 0) {
+              emitDecision(
+                'Resuming from checkpoint',
+                `${initialCheckpoint.completedFilePaths.length} saved file${
+                  initialCheckpoint.completedFilePaths.length === 1 ? '' : 's'
+                }`
+              );
+            }
 
             const uploadedUserImages: Array<{ name: string; url: string }> = [];
             if (validImages.length > 0 && resolvedImgbbKey) {
@@ -569,13 +745,81 @@ export async function POST(req: NextRequest) {
               }
             }
 
-            const userParts = buildUserParts(uploadedUserImages);
-
             emitDecision('Selected model', selectedTier.label);
-            let lastError: unknown = null;
 
-            for (let i = 0; i < candidateModels.length; i++) {
-              const modelName = candidateModels[i];
+            let lastError: unknown = null;
+            let modelIdx = 0;
+            const maxAttempts = Math.max(candidateModels.length, 3);
+            let activeCheckpoint: PartialArtifactCheckpoint | null = initialCheckpoint;
+            const streamStartTime = Date.now();
+            let lastPartialFileCount = initialCheckpoint?.completedFilePaths.length || 0;
+
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              if (req.signal.aborted) {
+                throw new Error('client_aborted');
+              }
+
+              const modelName = candidateModels[Math.min(modelIdx, candidateModels.length - 1)];
+              let passText = '';
+              let detectedArtifact = false;
+              const seenFiles = new Set<string>(Object.keys(workingFiles));
+              let seenShellCommands = 0;
+              let lastProgressEmit = 0;
+
+              const scanDecisions = () => {
+                if (!detectedArtifact) {
+                  const artifactMatch = passText.match(/<boltArtifact\b([^>]*)>/i);
+                  if (artifactMatch) {
+                    detectedArtifact = true;
+                    const attrs = artifactMatch[1];
+                    const stackMatch = attrs.match(/stack=["']([^"']+)["']/i);
+                    const titleMatch = attrs.match(/title=["']([^"']+)["']/i);
+                    emitDecision(
+                      stackMatch ? `Selected stack: ${stackMatch[1]}` : 'Structuring workspace update',
+                      titleMatch?.[1]
+                    );
+                  }
+                }
+
+                const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
+                let match: RegExpExecArray | null;
+                while ((match = fileRegex.exec(passText)) !== null) {
+                  const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
+                  const filePath = pathMatch?.[1];
+                  if (filePath && !seenFiles.has(filePath)) {
+                    seenFiles.add(filePath);
+                    const isImgTag = /type=["']image["']/i.test(match[0]);
+                    emitDecision(isImgTag ? `Planned image ${filePath}` : `Writing ${filePath}`);
+                  }
+                }
+
+                const shellMatches = passText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
+                if (shellMatches && shellMatches.length > seenShellCommands) {
+                  for (let s = seenShellCommands; s < shellMatches.length; s++) {
+                    const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
+                    if (cmd) {
+                      emitDecision('Queued shell command', cmd);
+                    }
+                  }
+                  seenShellCommands = shellMatches.length;
+                }
+
+                // Emit incremental partial checkpoints whenever a new </boltAction> closes
+                const combinedSoFar = accumulatedRaw ? mergeArtifactResponses(accumulatedRaw, passText) : passText;
+                const closedCount = (combinedSoFar.match(/<\/boltAction>/gi) || []).length;
+                if (closedCount > lastPartialFileCount) {
+                  const snap = extractPartialArtifactCheckpoint(combinedSoFar);
+                  if (snap.completedFilePaths.length > lastPartialFileCount) {
+                    lastPartialFileCount = snap.completedFilePaths.length;
+                    emit({
+                      type: 'partial',
+                      text: snap.completedRawPrefix,
+                      completedFilesCount: snap.completedFilePaths.length,
+                      chars: combinedSoFar.length,
+                    });
+                  }
+                }
+              };
 
               try {
                 const model = genAI.getGenerativeModel({
@@ -587,95 +831,126 @@ export async function POST(req: NextRequest) {
                   history: formattedHistory,
                 });
 
-                let fullText = '';
-                let detectedArtifact = false;
-                const seenFiles = new Set<string>();
-                let seenShellCommands = 0;
-                let lastProgressEmit = 0;
+                const consumeStream = async (messageInput: string | Array<string | Part>) => {
+                  let streamTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+                  const heartbeatTimer = setInterval(() => {
+                    emit({ type: 'heartbeat', elapsedMs: Date.now() - streamStartTime });
+                  }, HEARTBEAT_INTERVAL_MS);
 
-                const scanDecisions = () => {
-                  if (!detectedArtifact) {
-                    const artifactMatch = fullText.match(/<boltArtifact\b([^>]*)>/i);
-                    if (artifactMatch) {
-                      detectedArtifact = true;
-                      const attrs = artifactMatch[1];
-                      const stackMatch = attrs.match(/stack=["']([^"']+)["']/i);
-                      const titleMatch = attrs.match(/title=["']([^"']+)["']/i);
-                      emitDecision(
-                        stackMatch ? `Selected stack: ${stackMatch[1]}` : 'Structuring workspace update',
-                        titleMatch?.[1]
-                      );
+                  const sendWithInitialTimeout = Promise.race([
+                    chat.sendMessageStream(messageInput),
+                    new Promise<never>((_, reject) => {
+                      streamTimeoutTimer = setTimeout(() => {
+                        reject(new StreamStallError('stream_stalled: Timed out waiting for AI stream start'));
+                      }, FIRST_CHUNK_TIMEOUT_MS);
+                    }),
+                  ]);
+
+                  let streamResult: Awaited<ReturnType<typeof chat.sendMessageStream>>;
+                  try {
+                    streamResult = await sendWithInitialTimeout;
+                  } finally {
+                    if (streamTimeoutTimer) {
+                      clearTimeout(streamTimeoutTimer);
+                      streamTimeoutTimer = null;
                     }
                   }
 
-                  const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
-                  let match: RegExpExecArray | null;
-                  while ((match = fileRegex.exec(fullText)) !== null) {
-                    const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
-                    const filePath = pathMatch?.[1];
-                    if (filePath && !seenFiles.has(filePath)) {
-                      seenFiles.add(filePath);
-                      const isImgTag = /type=["']image["']/i.test(match[0]);
-                      emitDecision(isImgTag ? `Planned image ${filePath}` : `Writing ${filePath}`);
-                    }
-                  }
+                  const iterator = streamResult.stream[Symbol.asyncIterator]();
+                  let hasReceivedChunk = false;
 
-                  const shellMatches = fullText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
-                  if (shellMatches && shellMatches.length > seenShellCommands) {
-                    for (let s = seenShellCommands; s < shellMatches.length; s++) {
-                      const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
-                      if (cmd) {
-                        emitDecision('Queued shell command', cmd);
+                  try {
+                    while (true) {
+                      if (req.signal.aborted) {
+                        throw new Error('client_aborted');
+                      }
+
+                      const waitMs = hasReceivedChunk ? INTER_CHUNK_STALL_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
+                      const nextResult = await Promise.race([
+                        iterator.next(),
+                        new Promise<never>((_, reject) => {
+                          streamTimeoutTimer = setTimeout(() => {
+                            reject(new StreamStallError());
+                          }, waitMs);
+                        }),
+                      ]);
+
+                      if (streamTimeoutTimer) {
+                        clearTimeout(streamTimeoutTimer);
+                        streamTimeoutTimer = null;
+                      }
+
+                      if (nextResult.done) break;
+
+                      const chunkText = nextResult.value.text();
+                      if (!chunkText) continue;
+
+                      hasReceivedChunk = true;
+                      passText += chunkText;
+                      scanDecisions();
+
+                      const now = Date.now();
+                      if (now - lastProgressEmit >= 120) {
+                        lastProgressEmit = now;
+                        const totalChars = accumulatedRaw.length + passText.length;
+                        emit({ type: 'progress', chars: totalChars });
                       }
                     }
-                    seenShellCommands = shellMatches.length;
-                  }
-                };
 
-                const consumeStream = async (messageInput: string | Array<string | Part>) => {
-                  const streamResult = await chat.sendMessageStream(messageInput);
-                  for await (const chunk of streamResult.stream) {
-                    const chunkText = chunk.text();
-                    if (!chunkText) continue;
-                    fullText += chunkText;
-                    scanDecisions();
-                    const now = Date.now();
-                    if (now - lastProgressEmit >= 120) {
-                      lastProgressEmit = now;
-                      emit({ type: 'progress', chars: fullText.length });
+                    emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
+                    return await Promise.race([
+                      streamResult.response,
+                      new Promise<never>((_, reject) => {
+                        streamTimeoutTimer = setTimeout(() => {
+                          reject(new StreamStallError('stream_stalled: Timed out finalizing AI response'));
+                        }, INTER_CHUNK_STALL_TIMEOUT_MS);
+                      }),
+                    ]);
+                  } catch (innerErr) {
+                    try {
+                      await iterator.return?.(undefined as never);
+                    } catch {
+                      // Ignore cleanup failure on aborted iterator
                     }
+                    throw innerErr;
+                  } finally {
+                    if (streamTimeoutTimer) clearTimeout(streamTimeoutTimer);
+                    clearInterval(heartbeatTimer);
                   }
-                  emit({ type: 'progress', chars: fullText.length });
-                  return await streamResult.response;
                 };
 
-                let response = await consumeStream(userParts);
+                const inputParts = buildUserParts(uploadedUserImages, workingFiles, activeCheckpoint);
+                let response = await consumeStream(inputParts);
+
                 let continues = 0;
                 const maxContinues = 3;
-
                 while (
                   continues < maxContinues &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-                    (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
+                    (passText.includes('<boltArtifact') && !passText.includes('</boltArtifact>')))
                 ) {
                   emitDecision('Continuing output', `pass ${continues + 2}`);
-                  const prevLen = fullText.length;
+                  const prevLen = passText.length;
                   response = await consumeStream(CONTINUE_PROMPT);
-                  if (fullText.length === prevLen) break;
+                  if (passText.length === prevLen) break;
                   continues++;
                 }
 
+                let mergedFullText = accumulatedRaw
+                  ? mergeArtifactResponses(accumulatedRaw, passText)
+                  : passText;
+
                 const resolvedImgResult = await resolveImageActionsInText(
-                  fullText,
+                  mergedFullText,
                   resolvedApiKey,
                   resolvedImgbbKey,
                   emitDecision
                 );
-                fullText = resolvedImgResult.text;
+                mergedFullText = resolvedImgResult.text;
 
                 emit({
                   type: 'done',
-                  text: fullText,
+                  text: mergedFullText,
                   model: selectedTier.label,
                   requestedStack: stack,
                   generatedImageLinks:
@@ -685,22 +960,126 @@ export async function POST(req: NextRequest) {
                 return;
               } catch (err: unknown) {
                 lastError = err;
-                if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
-                  emitDecision('Adjusting capacity', selectedTier.label);
+                if (req.signal.aborted) {
+                  controller.close();
+                  return;
+                }
+
+                // Merge whatever arrived before the failure into our persistent checkpoint
+                if (passText.trim()) {
+                  accumulatedRaw = accumulatedRaw
+                    ? mergeArtifactResponses(accumulatedRaw, passText)
+                    : passText;
+                }
+
+                const checkpoint = extractPartialArtifactCheckpoint(accumulatedRaw);
+                if (checkpoint.completedFilePaths.length > 0) {
+                  workingFiles = { ...workingFiles, ...checkpoint.completedFiles };
+                  emit({
+                    type: 'partial',
+                    text: checkpoint.completedRawPrefix,
+                    completedFilesCount: checkpoint.completedFilePaths.length,
+                    chars: accumulatedRaw.length,
+                  });
+                }
+
+                const { message, code } = classifyError(err);
+                const isRetryable = !NON_RETRYABLE_ERROR_CODES.has(code);
+
+                if (isRetryable && attempt + 1 < maxAttempts) {
+                  if (isFallbackEligibleError(err) && modelIdx + 1 < candidateModels.length) {
+                    modelIdx += 1;
+                    emitDecision('Adjusting capacity', selectedTier.label);
+                  }
+
+                  activeCheckpoint =
+                    accumulatedRaw.trim().length > 0 ? checkpoint : activeCheckpoint;
+
+                  const retryMsg = buildRetryNoticeMessage(
+                    code,
+                    checkpoint.completedFilePaths.length,
+                    attempt + 2,
+                    maxAttempts
+                  );
+
+                  emit({
+                    type: 'retry',
+                    attempt: attempt + 2,
+                    maxAttempts,
+                    code,
+                    message: retryMsg,
+                  });
+                  emitDecision(
+                    'Recovering response',
+                    checkpoint.completedFilePaths.length > 0
+                      ? `${checkpoint.completedFilePaths.length} files preserved`
+                      : `attempt ${attempt + 2}/${maxAttempts}`
+                  );
+
+                  // Persist clean prefix only before retrying next chunk
+                  if (checkpoint.completedRawPrefix) {
+                    accumulatedRaw = checkpoint.completedRawPrefix;
+                  }
+
+                  const delayMs = code === 'RATE_LIMIT' ? 2500 : 1200;
+                  await waitWithAbort(delayMs, req.signal);
                   continue;
                 }
+
+                // Out of server retries or non-retryable error
+                if (isRetryable && accumulatedRaw.trim().length > 0) {
+                  emit({
+                    type: 'error',
+                    error: message,
+                    code,
+                    retryable: true,
+                    partialText: checkpoint.completedRawPrefix || accumulatedRaw,
+                  });
+                  controller.close();
+                  return;
+                }
+
                 throw err;
               }
             }
 
-            throw lastError || new Error('All configured models failed.');
+            const finalErr = classifyError(lastError || new Error('All configured models failed.'));
+            const finalCheckpoint = extractPartialArtifactCheckpoint(accumulatedRaw);
+            emit({
+              type: 'error',
+              error: finalErr.message,
+              code: finalErr.code,
+              retryable: !NON_RETRYABLE_ERROR_CODES.has(finalErr.code),
+              partialText:
+                accumulatedRaw.trim().length > 0
+                  ? finalCheckpoint.completedRawPrefix || accumulatedRaw
+                  : undefined,
+            });
+            controller.close();
           } catch (error: unknown) {
+            if (req.signal.aborted) {
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
             console.error('Assistant streaming error:', error);
             const { message, code } = classifyError(error);
+            const isRetryable = !NON_RETRYABLE_ERROR_CODES.has(code);
+            const checkpoint = accumulatedRaw.trim()
+              ? extractPartialArtifactCheckpoint(accumulatedRaw)
+              : null;
             emit({
               type: 'error',
               error: message,
               code,
+              retryable: isRetryable,
+              partialText:
+                checkpoint && accumulatedRaw.trim().length > 0
+                  ? checkpoint.completedRawPrefix || accumulatedRaw
+                  : undefined,
             });
             controller.close();
           }

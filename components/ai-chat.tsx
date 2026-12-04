@@ -22,12 +22,16 @@ import {
   ChevronDown,
   ImagePlus,
   X,
+  RotateCcw,
+  Square,
+  Loader2,
 } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChatMarkdown } from '@/components/chat-markdown';
 import { cn } from '@/lib/utils';
 import {
   parseBoltArtifactResponse,
+  extractPartialArtifactCheckpoint,
   isImageFile,
   toImageDataUrl,
   ProjectFiles,
@@ -50,6 +54,19 @@ interface ImageAttachment {
   previewUrl: string;
 }
 
+interface RetryContext {
+  prompt: string;
+  images?: ImageAttachment[];
+  partialRaw?: string;
+}
+
+interface RecoveryNotice {
+  message: string;
+  savedFilesCount: number;
+  attempt?: number;
+  maxAttempts?: number;
+}
+
 interface Message {
   id: string;
   role: 'user' | 'assistant';
@@ -65,6 +82,7 @@ interface Message {
   modelUsed?: string;
   durationMs?: number;
   isError?: boolean;
+  retryContext?: RetryContext;
   timestamp: Date;
 }
 
@@ -307,8 +325,34 @@ const SAFE_ERROR_MESSAGES = new Set([
   'Crux AI is temporarily busy. Please try again in a few seconds.',
   'Unable to fulfill that request. Please rephrase and try again.',
   'Request is too large. Try shortening your prompt or removing extra attachments.',
+  'Response paused while generating. Keeping completed code and retrying...',
   'Something went wrong while generating your response. Please try again.',
 ]);
+
+const NON_RETRYABLE_CLIENT_CODES = new Set([
+  'MISSING_API_KEY',
+  'INVALID_API_KEY',
+  'CONTENT_BLOCKED',
+  'REQUEST_TOO_LARGE',
+]);
+
+const MAX_CLIENT_AUTO_RETRIES = 3;
+const CLIENT_INITIAL_STALL_MS = 45_000;
+const CLIENT_STREAM_STALL_MS = 28_000;
+
+class StreamAttemptError extends Error {
+  code?: string;
+  retryable: boolean;
+  partialText?: string;
+
+  constructor(message: string, options?: { code?: string; retryable?: boolean; partialText?: string }) {
+    super(message);
+    this.name = 'StreamAttemptError';
+    this.code = options?.code;
+    this.retryable = options?.retryable ?? true;
+    this.partialText = options?.partialText;
+  }
+}
 
 function maskClientError(err: unknown): string {
   const msg = err instanceof Error ? err.message : '';
@@ -335,6 +379,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   const [streamDecisions, setStreamDecisions] = useState<DecisionItem[]>([]);
   const [streamChars, setStreamChars] = useState(0);
   const [streamElapsedMs, setStreamElapsedMs] = useState(0);
+  const [recoveryNotice, setRecoveryNotice] = useState<RecoveryNotice | null>(null);
   const [appliedMessageIds, setAppliedMessageIds] = useState<Set<string>>(new Set());
   const [apiKey, setApiKey] = useState('');
   const [imgbbKey, setImgbbKey] = useState('');
@@ -345,6 +390,8 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const userCancelledRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -363,7 +410,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   useEffect(() => {
     const el = scrollAreaRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLElement | null;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, loading, streamDecisions.length]);
+  }, [messages, loading, streamDecisions.length, recoveryNotice]);
 
   useEffect(() => {
     if (!loading) return;
@@ -433,194 +480,475 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
     setAttachedImages((prev) => prev.filter((img) => img.id !== id));
   };
 
-  const sendPrompt = async (promptText: string, imagesOverride?: ImageAttachment[]) => {
+  const handleStopGeneration = () => {
+    userCancelledRef.current = true;
+    activeAbortRef.current?.abort();
+  };
+
+  const sendPrompt = async (
+    promptText: string,
+    imagesOverride?: ImageAttachment[],
+    resumeOpts?: { partialRaw?: string; replaceErrorMessageId?: string }
+  ) => {
     const trimmed = promptText.trim();
     const imagesToSend = imagesOverride ?? attachedImages;
     if ((!trimmed && imagesToSend.length === 0) || loading) return;
 
+    userCancelledRef.current = false;
+    const isManualResume = Boolean(resumeOpts?.replaceErrorMessageId);
     const userMessageId = Date.now().toString();
-    const userMessage: Message = {
-      id: userMessageId,
-      role: 'user',
-      content: trimmed || `Build from reference image${imagesToSend.length > 1 ? 's' : ''}`,
-      images: imagesToSend.length > 0 ? imagesToSend : undefined,
-      timestamp: new Date(),
-    };
 
-    setMessages((prev) => [...prev, userMessage]);
-    if (!imagesOverride) {
+    const historySnapshot = messages
+      .filter((m) => !m.isError)
+      .map((m) => ({
+        role: m.role,
+        content:
+          (m.rawContent
+            ? m.rawContent.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[generated-image-data]')
+            : null) ||
+          (m.images?.length
+            ? `${m.content}\n[${m.images.length} reference image(s) attached${m.hostedImageUrls?.length
+              ? ': ' + m.hostedImageUrls.map((u) => `${u.name}=${u.url}`).join(', ')
+              : ''
+            }]`
+            : m.content),
+      }));
+
+    if (resumeOpts?.replaceErrorMessageId) {
+      setMessages((prev) => prev.filter((m) => m.id !== resumeOpts.replaceErrorMessageId));
+    } else {
+      const userMessage: Message = {
+        id: userMessageId,
+        role: 'user',
+        content: trimmed || `Build from reference image${imagesToSend.length > 1 ? 's' : ''}`,
+        images: imagesToSend.length > 0 ? imagesToSend : undefined,
+        timestamp: new Date(),
+      };
+      setMessages((prev) => [...prev, userMessage]);
+    }
+
+    if (!imagesOverride && !isManualResume) {
       setInput('');
       setAttachedImages([]);
     }
     setStreamDecisions([]);
     setStreamChars(0);
     setStreamElapsedMs(0);
+    setRecoveryNotice(null);
     setLoading(true);
+
     const startedAt = Date.now();
     const collectedDecisions: DecisionItem[] = [];
+    let accumulatedPartialRaw = resumeOpts?.partialRaw || '';
+    let workingFiles: ProjectFiles = { ...files };
+    const turnGeneratedFiles: ProjectFiles = {};
+    const turnShellCommands = new Set<string>();
+    const appliedFileContentMap = new Map<string, string>();
+    let lastInferredStack: ConcreteStack | undefined;
+
+    const applyPartialCheckpoint = (candidateRaw: string) => {
+      if (!candidateRaw.trim()) return null;
+      const checkpoint = extractPartialArtifactCheckpoint(candidateRaw);
+      if (checkpoint.stack) lastInferredStack = checkpoint.stack;
+
+      const changedFiles: ProjectFiles = {};
+      for (const [filePath, fileObj] of Object.entries(checkpoint.completedFiles)) {
+        workingFiles[filePath] = fileObj;
+        turnGeneratedFiles[filePath] = fileObj;
+        if (appliedFileContentMap.get(filePath) !== fileObj.content) {
+          appliedFileContentMap.set(filePath, fileObj.content);
+          changedFiles[filePath] = fileObj;
+        }
+      }
+      for (const cmd of checkpoint.completedShellCommands) {
+        turnShellCommands.add(cmd);
+      }
+
+      if (Object.keys(changedFiles).length > 0) {
+        // Apply newly completed files immediately; shell commands run once generation completes
+        onGenerateFiles(changedFiles, [], checkpoint.stack);
+      }
+
+      return checkpoint;
+    };
+
+    if (accumulatedPartialRaw) {
+      applyPartialCheckpoint(accumulatedPartialRaw);
+    }
+
+    let completedRawContent = '';
+    let finalModelUsed: string | undefined;
+    let finalGeneratedImageLinks: Array<{ path: string; url: string }> = [];
+    let finalError: unknown = null;
+    let finishedSuccessfully = false;
 
     try {
-      const res = await fetch('/api/assistant', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: trimmed,
-          images: imagesToSend.map((img) => ({
-            name: img.name,
-            mimeType: img.mimeType,
-            data: img.data,
-          })),
-          stack: selectedStack,
-          history: messages
-            .filter((m) => !m.isError)
-            .map((m) => ({
-              role: m.role,
-              content:
-                (m.rawContent
-                  ? m.rawContent.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+/g, '[generated-image-data]')
-                  : null) ||
-                (m.images?.length
-                  ? `${m.content}\n[${m.images.length} reference image(s) attached${m.hostedImageUrls?.length
-                    ? ': ' + m.hostedImageUrls.map((u) => `${u.name}=${u.url}`).join(', ')
-                    : ''
-                  }]`
-                  : m.content),
-            })),
-          currentFiles: files,
-          apiKey: apiKey.trim() || undefined,
-          imgbbApiKey: imgbbKey.trim() || undefined,
-          model,
-          stream: true,
-        }),
-      });
+      for (let clientAttempt = 0; clientAttempt <= MAX_CLIENT_AUTO_RETRIES; clientAttempt++) {
+        if (userCancelledRef.current) break;
 
-      const contentType = res.headers.get('content-type') || '';
+        const controller = new AbortController();
+        activeAbortRef.current = controller;
 
-      if (!res.ok || !contentType.includes('application/x-ndjson') || !res.body) {
-        const data = await res.json().catch(() => null);
-        if (data?.code === 'MISSING_API_KEY' || data?.code === 'INVALID_API_KEY') {
-          setNeedsKeyHint(true);
-          setShowSettings(true);
-        }
-        throw new Error(data?.error || 'Something went wrong while generating your response. Please try again.');
-      }
+        let stallTimedOut = false;
+        let hasStreamProgress = false;
+        let lastActivityAt = Date.now();
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let rawContent = '';
-      let modelUsed: string | undefined;
-      let generatedImageLinks: Array<{ path: string; url: string }> = [];
-
-      const handleEvent = (line: string) => {
-        const trimmedLine = line.trim();
-        if (!trimmedLine) return;
-        const evt = JSON.parse(trimmedLine) as
-          | { type: 'decision'; id: string; label: string; detail?: string }
-          | { type: 'progress'; chars: number }
-          | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
-          | {
-            type: 'done';
-            text: string;
-            model: string;
-            generatedImageLinks?: Array<{ path: string; url: string }>;
+        const stallInterval = setInterval(() => {
+          const timeoutLimit = hasStreamProgress ? CLIENT_STREAM_STALL_MS : CLIENT_INITIAL_STALL_MS;
+          if (Date.now() - lastActivityAt > timeoutLimit) {
+            stallTimedOut = true;
+            controller.abort();
           }
-          | { type: 'error'; error: string; code?: string };
+        }, 1000);
 
-        if (evt.type === 'decision') {
-          const item: DecisionItem = { id: evt.id, label: evt.label, detail: evt.detail };
-          collectedDecisions.push(item);
-          setStreamDecisions([...collectedDecisions]);
-        } else if (evt.type === 'progress') {
-          setStreamChars(evt.chars);
-        } else if (evt.type === 'uploaded_images') {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === userMessageId ? { ...m, hostedImageUrls: evt.images } : m))
-          );
-        } else if (evt.type === 'done') {
-          rawContent = evt.text || '';
-          modelUsed = evt.model;
-          generatedImageLinks = evt.generatedImageLinks || [];
-        } else if (evt.type === 'error') {
-          if (evt.code === 'MISSING_API_KEY' || evt.code === 'INVALID_API_KEY') {
-            setNeedsKeyHint(true);
-            setShowSettings(true);
+        try {
+          const res = await fetch('/api/assistant', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              prompt: trimmed,
+              images: imagesToSend.map((img) => ({
+                name: img.name,
+                mimeType: img.mimeType,
+                data: img.data,
+              })),
+              stack: selectedStack,
+              history: historySnapshot,
+              currentFiles: workingFiles,
+              partialResponse: accumulatedPartialRaw || undefined,
+              resumeAttempt: clientAttempt,
+              apiKey: apiKey.trim() || undefined,
+              imgbbApiKey: imgbbKey.trim() || undefined,
+              model,
+              stream: true,
+            }),
+          });
+
+          lastActivityAt = Date.now();
+          const contentType = res.headers.get('content-type') || '';
+
+          if (!res.ok || !contentType.includes('application/x-ndjson') || !res.body) {
+            const data = await res.json().catch(() => null);
+            if (data?.code === 'MISSING_API_KEY' || data?.code === 'INVALID_API_KEY') {
+              setNeedsKeyHint(true);
+              setShowSettings(true);
+            }
+            const errCode = data?.code || (res.status === 429 ? 'RATE_LIMIT' : res.status >= 500 ? 'SERVICE_BUSY' : undefined);
+            const retryable = !NON_RETRYABLE_CLIENT_CODES.has(errCode || '') && (res.status === 429 || res.status >= 500);
+            throw new StreamAttemptError(
+              data?.error || 'Something went wrong while generating your response. Please try again.',
+              { code: errCode, retryable }
+            );
           }
-          throw new Error(evt.error || 'Failed to process AI request.');
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let passCompleted = false;
+
+          const handleEvent = (line: string) => {
+            const trimmedLine = line.trim();
+            if (!trimmedLine) return;
+            lastActivityAt = Date.now();
+
+            const evt = JSON.parse(trimmedLine) as
+              | { type: 'decision'; id: string; label: string; detail?: string }
+              | { type: 'progress'; chars: number }
+              | { type: 'heartbeat'; elapsedMs: number }
+              | { type: 'partial'; text: string; completedFilesCount: number; chars: number }
+              | { type: 'retry'; attempt: number; maxAttempts: number; code: string; message: string }
+              | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
+              | {
+                  type: 'done';
+                  text: string;
+                  model: string;
+                  generatedImageLinks?: Array<{ path: string; url: string }>;
+                }
+              | { type: 'error'; error: string; code?: string; retryable?: boolean; partialText?: string };
+
+            if (evt.type === 'decision') {
+              const item: DecisionItem = {
+                id: `a${clientAttempt}-${evt.id}`,
+                label: evt.label,
+                detail: evt.detail,
+              };
+              collectedDecisions.push(item);
+              setStreamDecisions([...collectedDecisions]);
+            } else if (evt.type === 'heartbeat') {
+              // Keeps client stall timer fresh while server actively waits/recovers
+            } else if (evt.type === 'progress') {
+              hasStreamProgress = true;
+              setStreamChars(evt.chars);
+            } else if (evt.type === 'partial') {
+              hasStreamProgress = true;
+              if (evt.text) {
+                accumulatedPartialRaw = evt.text;
+                const cp = applyPartialCheckpoint(accumulatedPartialRaw);
+                if (cp && recoveryNotice) {
+                  setRecoveryNotice((prev) =>
+                    prev ? { ...prev, savedFilesCount: Object.keys(turnGeneratedFiles).length } : prev
+                  );
+                }
+              }
+            } else if (evt.type === 'retry') {
+              hasStreamProgress = true;
+              setRecoveryNotice({
+                message: evt.message,
+                savedFilesCount: Object.keys(turnGeneratedFiles).length,
+                attempt: evt.attempt,
+                maxAttempts: evt.maxAttempts,
+              });
+            } else if (evt.type === 'uploaded_images') {
+              if (!isManualResume) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === userMessageId ? { ...m, hostedImageUrls: evt.images } : m))
+                );
+              }
+            } else if (evt.type === 'done') {
+              passCompleted = true;
+              completedRawContent = evt.text || '';
+              finalModelUsed = evt.model;
+              finalGeneratedImageLinks = evt.generatedImageLinks || [];
+            } else if (evt.type === 'error') {
+              if (evt.code === 'MISSING_API_KEY' || evt.code === 'INVALID_API_KEY') {
+                setNeedsKeyHint(true);
+                setShowSettings(true);
+              }
+              if (evt.partialText) {
+                accumulatedPartialRaw = evt.partialText;
+                applyPartialCheckpoint(accumulatedPartialRaw);
+              }
+              throw new StreamAttemptError(evt.error || 'Failed to process AI request.', {
+                code: evt.code,
+                retryable: evt.retryable ?? !NON_RETRYABLE_CLIENT_CODES.has(evt.code || ''),
+                partialText: evt.partialText,
+              });
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            lastActivityAt = Date.now();
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              handleEvent(line);
+            }
+          }
+
+          if (buffer.trim()) {
+            handleEvent(buffer);
+          }
+
+          if (!passCompleted) {
+            throw new StreamAttemptError('Connection ended before response completed.', {
+              code: 'STREAM_DROPPED',
+              retryable: true,
+            });
+          }
+
+          finishedSuccessfully = true;
+          clearInterval(stallInterval);
+          break;
+        } catch (err: unknown) {
+          clearInterval(stallInterval);
+          finalError = err;
+
+          if (userCancelledRef.current) {
+            break;
+          }
+
+          const errCode =
+            err instanceof StreamAttemptError
+              ? err.code
+              : stallTimedOut
+                ? 'STREAM_STALLED'
+                : 'STREAM_INTERRUPTED';
+
+          const isRetryable =
+            stallTimedOut ||
+            (err instanceof StreamAttemptError
+              ? err.retryable && !NON_RETRYABLE_CLIENT_CODES.has(err.code || '')
+              : true);
+
+          if (isRetryable && clientAttempt < MAX_CLIENT_AUTO_RETRIES) {
+            const savedCount = Object.keys(turnGeneratedFiles).length;
+            const nextTry = clientAttempt + 2;
+            const maxTries = MAX_CLIENT_AUTO_RETRIES + 1;
+            const noticeMessage = stallTimedOut
+              ? savedCount > 0
+                ? `No response received for a while — saved ${savedCount} file${savedCount === 1 ? '' : 's'}. Retrying from checkpoint (${nextTry}/${maxTries})...`
+                : `AI response stalled — retrying automatically (${nextTry}/${maxTries})...`
+              : errCode === 'RATE_LIMIT'
+                ? `Usage limit reached — ${savedCount > 0 ? `saved ${savedCount} files. ` : ''}Waiting briefly before continuing (${nextTry}/${maxTries})...`
+                : `AI stream interrupted — ${savedCount > 0 ? `saved ${savedCount} file${savedCount === 1 ? '' : 's'}. ` : ''}Continuing from checkpoint (${nextTry}/${maxTries})...`;
+
+            setRecoveryNotice({
+              message: noticeMessage,
+              savedFilesCount: savedCount,
+              attempt: nextTry,
+              maxAttempts: maxTries,
+            });
+
+            collectedDecisions.push({
+              id: `c${clientAttempt}-recover`,
+              label: stallTimedOut ? 'Stream timed out — retrying' : 'AI error — continuing from checkpoint',
+              detail: savedCount > 0 ? `${savedCount} files kept · attempt ${nextTry}/${maxTries}` : `attempt ${nextTry}/${maxTries}`,
+            });
+            setStreamDecisions([...collectedDecisions]);
+
+            const delayMs = errCode === 'RATE_LIMIT' ? 3000 : 1500;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          }
+
+          break;
+        } finally {
+          if (activeAbortRef.current === controller) {
+            activeAbortRef.current = null;
+          }
         }
-      };
+      }
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-        for (const line of lines) {
-          handleEvent(line);
+      if (userCancelledRef.current) {
+        const savedPaths = Object.keys(turnGeneratedFiles);
+        if (savedPaths.length > 0) {
+          const stoppedId = (Date.now() + 1).toString();
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: stoppedId,
+              role: 'assistant',
+              content: `Generation stopped by you. Kept ${savedPaths.length} completed file${savedPaths.length === 1 ? '' : 's'} in the workspace.`,
+              rawContent: accumulatedPartialRaw || undefined,
+              generatedPaths: savedPaths,
+              stack: lastInferredStack,
+              decisions: collectedDecisions.length > 0 ? collectedDecisions : undefined,
+              durationMs: Date.now() - startedAt,
+              retryContext: {
+                prompt: trimmed,
+                images: imagesToSend.length > 0 ? imagesToSend : undefined,
+                partialRaw: accumulatedPartialRaw || undefined,
+              },
+              timestamp: new Date(),
+            },
+          ]);
+          setAppliedMessageIds((prev) => new Set([...prev, stoppedId]));
         }
+        return;
       }
 
-      if (buffer.trim()) {
-        handleEvent(buffer);
+      if (finishedSuccessfully) {
+        const parsed = parseBoltArtifactResponse(completedRawContent);
+        const mergedFiles: ProjectFiles = {
+          ...turnGeneratedFiles,
+          ...parsed.files,
+        };
+        const mergedShellCommands = Array.from(
+          new Set([...turnShellCommands, ...parsed.shellCommands])
+        );
+        const generatedPaths = Object.keys(mergedFiles);
+        const hostedMap = new Map(finalGeneratedImageLinks.map((l) => [l.path, l.url]));
+        const generatedImagePreviews = generatedPaths
+          .filter((p) => isImageFile(p))
+          .map((p) => ({
+            path: p,
+            url: toImageDataUrl(p, mergedFiles[p].content),
+            hostedUrl: hostedMap.get(p),
+          }));
+
+        let displayContent = parsed.summaryText;
+        if (!displayContent) {
+          displayContent =
+            generatedPaths.length > 0
+              ? `Generated ${generatedPaths.length} file${generatedPaths.length === 1 ? '' : 's'}${parsed.title ? ` for "${parsed.title}"` : ''}.`
+              : completedRawContent.trim() || 'Done.';
+        }
+
+        const assistantId = (Date.now() + 1).toString();
+        const assistantMessage: Message = {
+          id: assistantId,
+          role: 'assistant',
+          content: displayContent,
+          rawContent: completedRawContent,
+          generatedPaths,
+          generatedImagePreviews: generatedImagePreviews.length > 0 ? generatedImagePreviews : undefined,
+          shellCommands: mergedShellCommands,
+          stack: parsed.stack || lastInferredStack,
+          decisions: collectedDecisions,
+          modelUsed: finalModelUsed,
+          durationMs: Date.now() - startedAt,
+          timestamp: new Date(),
+        };
+
+        setMessages((prev) => [...prev, assistantMessage]);
+
+        if (generatedPaths.length > 0 || mergedShellCommands.length > 0) {
+          onGenerateFiles(mergedFiles, mergedShellCommands, parsed.stack || lastInferredStack);
+          setAppliedMessageIds((prev) => new Set([...prev, assistantId]));
+        }
+        return;
       }
 
-      const parsed = parseBoltArtifactResponse(rawContent);
-      const generatedPaths = Object.keys(parsed.files);
-      const hostedMap = new Map(generatedImageLinks.map((l) => [l.path, l.url]));
-      const generatedImagePreviews = generatedPaths
-        .filter((p) => isImageFile(p))
-        .map((p) => ({
-          path: p,
-          url: toImageDataUrl(p, parsed.files[p].content),
-          hostedUrl: hostedMap.get(p),
-        }));
+      // All retries exhausted — surface masked error while keeping any saved partial files
+      const savedPaths = Object.keys(turnGeneratedFiles);
+      const maskedMsg = maskClientError(finalError);
+      const errorMsg =
+        savedPaths.length > 0
+          ? `${maskedMsg} (${savedPaths.length} generated file${savedPaths.length === 1 ? ' was' : 's were'} kept in your workspace.)`
+          : maskedMsg;
+      const errCode = finalError instanceof StreamAttemptError ? finalError.code : undefined;
+      const canManualResume = !NON_RETRYABLE_CLIENT_CODES.has(errCode || '');
 
-      let displayContent = parsed.summaryText;
-      if (!displayContent) {
-        displayContent =
-          generatedPaths.length > 0
-            ? `Generated ${generatedPaths.length} file${generatedPaths.length === 1 ? '' : 's'}${parsed.title ? ` for "${parsed.title}"` : ''}.`
-            : rawContent.trim() || 'Done.';
-      }
-
-      const assistantId = (Date.now() + 1).toString();
-      const assistantMessage: Message = {
-        id: assistantId,
-        role: 'assistant',
-        content: displayContent,
-        rawContent,
-        generatedPaths,
-        generatedImagePreviews: generatedImagePreviews.length > 0 ? generatedImagePreviews : undefined,
-        shellCommands: parsed.shellCommands,
-        stack: parsed.stack,
-        decisions: collectedDecisions,
-        modelUsed,
-        durationMs: Date.now() - startedAt,
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
-
-      if (generatedPaths.length > 0 || parsed.shellCommands.length > 0) {
-        onGenerateFiles(parsed.files, parsed.shellCommands, parsed.stack);
-        setAppliedMessageIds((prev) => new Set([...prev, assistantId]));
-      }
+      const errId = (Date.now() + 1).toString();
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: errId,
+          role: 'assistant',
+          content: errorMsg,
+          rawContent: accumulatedPartialRaw || undefined,
+          generatedPaths: savedPaths.length > 0 ? savedPaths : undefined,
+          decisions: collectedDecisions.length > 0 ? collectedDecisions : undefined,
+          durationMs: Date.now() - startedAt,
+          isError: true,
+          retryContext: canManualResume
+            ? {
+                prompt: trimmed,
+                images: imagesToSend.length > 0 ? imagesToSend : undefined,
+                partialRaw: accumulatedPartialRaw || undefined,
+              }
+            : undefined,
+          timestamp: new Date(),
+        },
+      ]);
     } catch (err: unknown) {
       const errorMsg = maskClientError(err);
+      const savedPaths = Object.keys(turnGeneratedFiles);
       setMessages((prev) => [
         ...prev,
         {
           id: (Date.now() + 1).toString(),
           role: 'assistant',
           content: errorMsg,
+          generatedPaths: savedPaths.length > 0 ? savedPaths : undefined,
           decisions: collectedDecisions.length > 0 ? collectedDecisions : undefined,
           durationMs: Date.now() - startedAt,
           isError: true,
+          retryContext: {
+            prompt: trimmed,
+            images: imagesToSend.length > 0 ? imagesToSend : undefined,
+            partialRaw: accumulatedPartialRaw || undefined,
+          },
           timestamp: new Date(),
         },
       ]);
     } finally {
+      activeAbortRef.current = null;
+      setRecoveryNotice(null);
       setLoading(false);
     }
   };
@@ -894,30 +1222,66 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
                     <span>
                       {message.timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                     </span>
-                    {message.role === 'assistant' && !message.isError && filePaths.length > 0 && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-xs"
-                        onClick={() => handleApplyMessageFiles(message)}
-                      >
-                        {isApplied ? (
-                          <>
-                            <Check className="h-3 w-3 mr-1 text-green-500" />
-                            Applied
-                          </>
-                        ) : (
-                          <>
-                            <FileDown className="h-3 w-3 mr-1" />
-                            Apply Files
-                          </>
-                        )}
-                      </Button>
-                    )}
+                    <div className="flex items-center gap-1">
+                      {message.role === 'assistant' && message.retryContext && !loading && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-xs text-foreground hover:bg-background/60"
+                          onClick={() =>
+                            sendPrompt(
+                              message.retryContext!.prompt,
+                              message.retryContext!.images,
+                              {
+                                partialRaw: message.retryContext!.partialRaw,
+                                replaceErrorMessageId: message.id,
+                              }
+                            )
+                          }
+                        >
+                          <RotateCcw className="h-3 w-3 mr-1" />
+                          Continue
+                        </Button>
+                      )}
+                      {message.role === 'assistant' && !message.isError && filePaths.length > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-xs"
+                          onClick={() => handleApplyMessageFiles(message)}
+                        >
+                          {isApplied ? (
+                            <>
+                              <Check className="h-3 w-3 mr-1 text-green-500" />
+                              Applied
+                            </>
+                          ) : (
+                            <>
+                              <FileDown className="h-3 w-3 mr-1" />
+                              Apply Files
+                            </>
+                          )}
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
             })
+          )}
+
+          {loading && recoveryNotice && (
+            <div className="mr-auto max-w-[95%] rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 flex items-start gap-2 shadow-sm animate-in fade-in duration-200">
+              <Loader2 className="h-3.5 w-3.5 mt-0.5 shrink-0 animate-spin" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-medium leading-snug">{recoveryNotice.message}</div>
+                {recoveryNotice.savedFilesCount > 0 && (
+                  <div className="text-[10px] opacity-80 font-mono">
+                    {recoveryNotice.savedFilesCount} generated file{recoveryNotice.savedFilesCount === 1 ? '' : 's'} added to workspace · waiting to finish remaining code
+                  </div>
+                )}
+              </div>
+            </div>
           )}
 
           {loading && (
@@ -1026,15 +1390,29 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
             disabled={loading}
             className="h-7 flex-1 border-0 bg-transparent px-1 text-xs shadow-none focus-visible:ring-0"
           />
-          <Button
-            type="submit"
-            size="icon"
-            disabled={loading || (!input.trim() && attachedImages.length === 0)}
-            aria-label="Send message"
-            className="h-7 w-7 shrink-0"
-          >
-            <Send className="h-3.5 w-3.5" />
-          </Button>
+          {loading ? (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              onClick={handleStopGeneration}
+              title="Stop generation (keeps completed files)"
+              aria-label="Stop generation"
+              className="h-7 w-7 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+            >
+              <Square className="h-3 w-3 fill-current" />
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              size="icon"
+              disabled={!input.trim() && attachedImages.length === 0}
+              aria-label="Send message"
+              className="h-7 w-7 shrink-0"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </Button>
+          )}
         </div>
       </form>
     </div>
