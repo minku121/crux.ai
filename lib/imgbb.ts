@@ -32,6 +32,7 @@ export async function uploadBase64ToImgBB(
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body: params.toString(),
+      signal: AbortSignal.timeout(10_000),
     });
 
     if (!res.ok) {

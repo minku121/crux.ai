@@ -30,6 +30,8 @@ import { cn } from '@/lib/utils';
 import {
   parseCruxArtifactResponse,
   isImageFile,
+  isDataUrl,
+  isRasterImageFile,
   toImageDataUrl,
   ProjectFiles,
   TechStack,
@@ -435,6 +437,18 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
     const startedAt = Date.now();
     const collectedDecisions: DecisionItem[] = [];
 
+    const lightweightFiles: Record<string, { content: string; language?: string }> = {};
+    for (const [path, file] of Object.entries(files)) {
+      if (path.includes('node_modules/') || path.endsWith('package-lock.json') || path.endsWith('/.folder')) {
+        continue;
+      }
+      if (isDataUrl(file.content) || isRasterImageFile(path)) {
+        lightweightFiles[path] = { content: '[image-asset]', language: file.language };
+      } else {
+        lightweightFiles[path] = file;
+      }
+    }
+
     try {
       const res = await fetch('/api/assistant', {
         method: 'POST',
@@ -449,6 +463,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
           stack: selectedStack,
           history: messages
             .filter((m) => !m.isError)
+            .slice(-8)
             .map((m) => ({
               role: m.role,
               content:
@@ -462,7 +477,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
                   }]`
                   : m.content),
             })),
-          currentFiles: files,
+          currentFiles: lightweightFiles,
           apiKey: apiKey.trim() || undefined,
           imgbbApiKey: imgbbKey.trim() || undefined,
           model,
@@ -473,10 +488,25 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       const contentType = res.headers.get('content-type') || '';
 
       if (!res.ok || !contentType.includes('application/x-ndjson') || !res.body) {
-        const data = await res.json();
+        let data: { error?: string; code?: string } | null = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
         if (data?.code === 'MISSING_API_KEY' || data?.code === 'INVALID_API_KEY') {
           setNeedsKeyHint(true);
           setShowSettings(true);
+        }
+        if (res.status === 413) {
+          throw new AssistantApiError(
+            'Request is too large. Try removing attachments or starting a fresh chat.'
+          );
+        }
+        if (res.status === 504 || res.status === 502) {
+          throw new AssistantApiError(
+            'The server timed out while generating. Try a smaller or more focused prompt.'
+          );
         }
         throw new AssistantApiError(
           data?.error || 'Unable to complete this request right now. Please try again.'
@@ -487,6 +517,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       const decoder = new TextDecoder();
       let buffer = '';
       let rawContent = '';
+      let receivedDone = false;
       let modelUsed: string | undefined;
       let generatedImageLinks: Array<{ path: string; url: string }> = [];
 
@@ -516,6 +547,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
             prev.map((m) => (m.id === userMessageId ? { ...m, hostedImageUrls: evt.images } : m))
           );
         } else if (evt.type === 'done') {
+          receivedDone = true;
           rawContent = evt.text || '';
           modelUsed = evt.model ? (MODEL_OPTIONS.some((m) => m.label === evt.model) ? evt.model : getModelLabel(evt.model)) : undefined;
           generatedImageLinks = evt.generatedImageLinks || [];
@@ -543,6 +575,12 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
 
       if (buffer.trim()) {
         handleEvent(buffer);
+      }
+
+      if (!receivedDone) {
+        throw new AssistantApiError(
+          'Response timed out before finishing. Try a smaller prompt or split the request into steps.'
+        );
       }
 
       const parsed = parseCruxArtifactResponse(rawContent);

@@ -10,6 +10,9 @@ import {
 import { uploadBase64ToImgBB } from '@/lib/imgbb';
 import { getModelLabel } from '@/lib/models';
 
+export const maxDuration = 60;
+export const dynamic = 'force-dynamic';
+
 interface ChatHistoryItem {
   role: 'user' | 'assistant' | 'model';
   content: string;
@@ -55,7 +58,14 @@ function isFallbackEligibleError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     msg.includes('404') ||
+    msg.includes('429') ||
+    msg.includes('500') ||
     msg.includes('503') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
     msg.includes('not found') ||
     msg.includes('not supported') ||
     msg.includes('no longer available') ||
@@ -277,6 +287,7 @@ async function generateImageWithGemini(
               responseModalities: ['TEXT', 'IMAGE'],
             },
           }),
+          signal: AbortSignal.timeout(12_000),
         }
       );
 
@@ -317,36 +328,43 @@ async function resolveImageActionsInText(
   onDecision?: (label: string, detail?: string) => void
 ): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
   const imageTagRegex = /<(?:crux|bolt)Action\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
-  const matches = Array.from(rawText.matchAll(imageTagRegex));
+  const matches = Array.from(rawText.matchAll(imageTagRegex)).slice(0, 3);
   if (matches.length === 0) return { text: rawText, hostedLinks: [] };
+
+  const results = await Promise.all(
+    matches.map(async (match) => {
+      const fullTag = match[0];
+      const attrs = match[1];
+      const promptBody = match[2].trim();
+      const pathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+      const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
+
+      onDecision?.(`Generating image ${filePath}`);
+      const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
+      onDecision?.(
+        generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
+        generated.modelUsed ? getModelLabel(generated.modelUsed) : undefined
+      );
+
+      let hostedLink: HostedImageLink | null = null;
+      if (imgbbKey && !generated.isFallback) {
+        const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
+        if (uploaded) {
+          hostedLink = { path: filePath, url: uploaded.url };
+          onDecision?.(`Hosted ${filePath} on ImgBB`, uploaded.url);
+        }
+      }
+
+      const replacement = `<cruxAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</cruxAction>`;
+      return { fullTag, replacement, hostedLink };
+    })
+  );
 
   let updated = rawText;
   const hostedLinks: HostedImageLink[] = [];
-
-  for (const match of matches.slice(0, 6)) {
-    const fullTag = match[0];
-    const attrs = match[1];
-    const promptBody = match[2].trim();
-    const pathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
-    const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
-
-    onDecision?.(`Generating image ${filePath}`);
-    const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
-    onDecision?.(
-      generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
-      generated.modelUsed ? getModelLabel(generated.modelUsed) : undefined
-    );
-
-    if (imgbbKey && !generated.isFallback) {
-      const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
-      if (uploaded) {
-        hostedLinks.push({ path: filePath, url: uploaded.url });
-        onDecision?.(`Hosted ${filePath} on ImgBB`, uploaded.url);
-      }
-    }
-
-    const replacement = `<cruxAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</cruxAction>`;
-    updated = updated.replace(fullTag, replacement);
+  for (const r of results) {
+    updated = updated.replace(r.fullTag, r.replacement);
+    if (r.hostedLink) hostedLinks.push(r.hostedLink);
   }
 
   return { text: updated, hostedLinks };
@@ -563,6 +581,21 @@ export async function POST(req: NextRequest) {
             emit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
           };
 
+          let latestProgressChars = 0;
+          let streamClosed = false;
+          const safeEmit = (event: StreamEvent) => {
+            if (streamClosed) return;
+            try {
+              emit(event);
+            } catch {
+              streamClosed = true;
+            }
+          };
+
+          const heartbeatTimer = setInterval(() => {
+            safeEmit({ type: 'progress', chars: latestProgressChars });
+          }, 2500);
+
           try {
             const contextParts = [
               workspaceFileCount > 0 ? `${workspaceFileCount} files` : 'blank workspace',
@@ -573,18 +606,22 @@ export async function POST(req: NextRequest) {
 
             const uploadedUserImages: Array<{ name: string; url: string }> = [];
             if (validImages.length > 0 && resolvedImgbbKey) {
-              for (let idx = 0; idx < validImages.length; idx++) {
-                const img = validImages[idx];
-                const imgName = img.name || `image-${idx + 1}`;
-                emitDecision(`Uploading ${imgName} to ImgBB`);
-                const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
-                if (uploaded) {
-                  uploadedUserImages.push({ name: imgName, url: uploaded.url });
-                  emitDecision(`ImgBB ready: ${imgName}`, uploaded.url);
+              emitDecision(`Uploading ${validImages.length} image${validImages.length === 1 ? '' : 's'} to ImgBB`);
+              const uploads = await Promise.all(
+                validImages.map(async (img, idx) => {
+                  const imgName = img.name || `image-${idx + 1}`;
+                  const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
+                  return uploaded ? { name: imgName, url: uploaded.url } : null;
+                })
+              );
+              for (const u of uploads) {
+                if (u) {
+                  uploadedUserImages.push(u);
+                  emitDecision(`ImgBB ready: ${u.name}`, u.url);
                 }
               }
               if (uploadedUserImages.length > 0) {
-                emit({ type: 'uploaded_images', images: uploadedUserImages });
+                safeEmit({ type: 'uploaded_images', images: uploadedUserImages });
               }
             }
 
@@ -659,23 +696,26 @@ export async function POST(req: NextRequest) {
                     const chunkText = chunk.text();
                     if (!chunkText) continue;
                     fullText += chunkText;
+                    latestProgressChars = fullText.length;
                     scanDecisions();
                     const now = Date.now();
                     if (now - lastProgressEmit >= 120) {
                       lastProgressEmit = now;
-                      emit({ type: 'progress', chars: fullText.length });
+                      safeEmit({ type: 'progress', chars: fullText.length });
                     }
                   }
-                  emit({ type: 'progress', chars: fullText.length });
+                  latestProgressChars = fullText.length;
+                  safeEmit({ type: 'progress', chars: fullText.length });
                   return await streamResult.response;
                 };
 
                 let response = await consumeStream(userParts);
                 let continues = 0;
-                const maxContinues = 3;
+                const maxContinues = 1;
 
                 while (
                   continues < maxContinues &&
+                  fullText.length < 50_000 &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
                     (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
                 ) {
@@ -686,6 +726,10 @@ export async function POST(req: NextRequest) {
                   continues++;
                 }
 
+                if (/<cruxArtifact\b/i.test(fullText) && !/<\/cruxArtifact>/i.test(fullText)) {
+                  fullText += '\n</cruxArtifact>';
+                }
+
                 const resolvedImgResult = await resolveImageActionsInText(
                   fullText,
                   resolvedApiKey,
@@ -694,7 +738,7 @@ export async function POST(req: NextRequest) {
                 );
                 fullText = resolvedImgResult.text;
 
-                emit({
+                safeEmit({
                   type: 'done',
                   text: fullText,
                   model: getModelLabel(modelName) || 'Crux Model',
@@ -702,7 +746,6 @@ export async function POST(req: NextRequest) {
                   generatedImageLinks:
                     resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
                 });
-                controller.close();
                 return;
               } catch (err: unknown) {
                 lastError = err;
@@ -718,12 +761,21 @@ export async function POST(req: NextRequest) {
           } catch (error: unknown) {
             console.error('Error in Gemini streaming API call:', error);
             const classified = classifyError(error);
-            emit({
+            safeEmit({
               type: 'error',
               error: classified.message,
               code: classified.code,
             });
-            controller.close();
+          } finally {
+            clearInterval(heartbeatTimer);
+            if (!streamClosed) {
+              streamClosed = true;
+              try {
+                controller.close();
+              } catch {
+                // Already closed
+              }
+            }
           }
         },
       });
@@ -732,6 +784,7 @@ export async function POST(req: NextRequest) {
         headers: {
           'Content-Type': 'application/x-ndjson; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
+          'X-Accel-Buffering': 'no',
         },
       });
     }
@@ -768,9 +821,10 @@ export async function POST(req: NextRequest) {
         let fullText = text;
 
         let continues = 0;
-        const maxContinues = 3;
+        const maxContinues = 1;
         while (
           continues < maxContinues &&
+          fullText.length < 50_000 &&
           (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
             (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
         ) {
@@ -780,6 +834,10 @@ export async function POST(req: NextRequest) {
           if (!text.trim()) break;
           fullText += '\n' + text;
           continues++;
+        }
+
+        if (/<cruxArtifact\b/i.test(fullText) && !/<\/cruxArtifact>/i.test(fullText)) {
+          fullText += '\n</cruxArtifact>';
         }
 
         const resolvedImgResult = await resolveImageActionsInText(fullText, resolvedApiKey, resolvedImgbbKey);
