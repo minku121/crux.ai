@@ -44,6 +44,8 @@ interface RequestBody {
 type StreamEvent =
   | { type: 'decision'; id: string; label: string; detail?: string }
   | { type: 'progress'; chars: number }
+  | { type: 'chunk'; delta: string }
+  | { type: 'reset' }
   | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
   | {
       type: 'done';
@@ -55,24 +57,15 @@ type StreamEvent =
   | { type: 'error'; error: string; code?: string };
 
 function isFallbackEligibleError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (
-    msg.includes('404') ||
-    msg.includes('429') ||
-    msg.includes('500') ||
-    msg.includes('503') ||
-    msg.includes('resource_exhausted') ||
-    msg.includes('quota') ||
-    msg.includes('rate limit') ||
-    msg.includes('timeout') ||
-    msg.includes('timed out') ||
-    msg.includes('not found') ||
-    msg.includes('not supported') ||
-    msg.includes('no longer available') ||
-    msg.includes('unavailable') ||
-    msg.includes('high demand') ||
-    msg.includes('overloaded')
-  );
+  const classified = classifyError(err);
+  if (
+    classified.code === 'INVALID_API_KEY' ||
+    classified.code === 'CONTENT_BLOCKED' ||
+    classified.code === 'CONTEXT_TOO_LARGE'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function classifyError(error: unknown): { message: string; code: string; status: number } {
@@ -109,11 +102,13 @@ function classifyError(error: unknown): { message: string; code: string; status:
 
   if (
     raw.includes('503') ||
+    raw.includes('502') ||
     raw.includes('500') ||
     raw.includes('overloaded') ||
     raw.includes('unavailable') ||
     raw.includes('high demand') ||
-    raw.includes('internal')
+    raw.includes('internal') ||
+    raw.includes('bad gateway')
   ) {
     return {
       message: 'Service is temporarily busy. Please try again in a few seconds.',
@@ -165,6 +160,14 @@ function classifyError(error: unknown): { message: string; code: string; status:
   if (
     raw.includes('timeout') ||
     raw.includes('timed out') ||
+    raw.includes('504') ||
+    raw.includes('aborted') ||
+    raw.includes('terminated') ||
+    raw.includes('error reading from the stream') ||
+    raw.includes('failed to parse stream') ||
+    raw.includes('error parsing json') ||
+    raw.includes('socket') ||
+    raw.includes('epipe') ||
     raw.includes('fetch failed') ||
     raw.includes('econn') ||
     raw.includes('enotfound') ||
@@ -269,7 +272,8 @@ function createFallbackGradientPng(seedText: string): string {
 
 async function generateImageWithGemini(
   apiKey: string,
-  imagePrompt: string
+  imagePrompt: string,
+  timeoutMs = 10_000
 ): Promise<{ dataUrl: string; modelUsed?: string; isFallback: boolean }> {
   for (const imgModel of IMAGE_GENERATION_MODELS) {
     try {
@@ -287,7 +291,7 @@ async function generateImageWithGemini(
               responseModalities: ['TEXT', 'IMAGE'],
             },
           }),
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(timeoutMs),
         }
       );
 
@@ -325,11 +329,18 @@ async function resolveImageActionsInText(
   rawText: string,
   apiKey: string,
   imgbbKey: string,
-  onDecision?: (label: string, detail?: string) => void
+  onDecision?: (label: string, detail?: string) => void,
+  deadlineAtMs?: number
 ): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
   const imageTagRegex = /<(?:crux|bolt)Action\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
   const matches = Array.from(rawText.matchAll(imageTagRegex)).slice(0, 3);
   if (matches.length === 0) return { text: rawText, hostedLinks: [] };
+
+  const remainingMs = deadlineAtMs ? deadlineAtMs - Date.now() : 20_000;
+  const skipRemoteImages = deadlineAtMs !== undefined && remainingMs < 5_000;
+  const perImageTimeoutMs = deadlineAtMs
+    ? Math.min(10_000, Math.max(3_000, remainingMs - 2_000))
+    : 10_000;
 
   const results = await Promise.all(
     matches.map(async (match) => {
@@ -340,14 +351,17 @@ async function resolveImageActionsInText(
       const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
 
       onDecision?.(`Generating image ${filePath}`);
-      const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
+      const generated = skipRemoteImages
+        ? { dataUrl: createFallbackGradientPng(promptBody || `Visual asset for ${filePath}`), isFallback: true }
+        : await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`, perImageTimeoutMs);
       onDecision?.(
         generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
         generated.modelUsed ? getModelLabel(generated.modelUsed) : undefined
       );
 
       let hostedLink: HostedImageLink | null = null;
-      if (imgbbKey && !generated.isFallback) {
+      const timeLeftForImgbb = deadlineAtMs ? deadlineAtMs - Date.now() : 15_000;
+      if (imgbbKey && !generated.isFallback && timeLeftForImgbb > 3_500) {
         const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
         if (uploaded) {
           hostedLink = { path: filePath, url: uploaded.url };
@@ -562,6 +576,9 @@ export async function POST(req: NextRequest) {
       : DEFAULT_MODELS;
 
     if (body.stream) {
+      const requestStartMs = Date.now();
+      const SOFT_STREAM_DEADLINE_MS = 50_000;
+      const FINALIZE_DEADLINE_MS = 55_000;
       const encoder = new TextEncoder();
       const workspaceFileCount = body.currentFiles
         ? Object.keys(body.currentFiles).filter(
@@ -575,12 +592,6 @@ export async function POST(req: NextRequest) {
             controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
           };
 
-          let decisionSeq = 0;
-          const emitDecision = (label: string, detail?: string) => {
-            decisionSeq += 1;
-            emit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
-          };
-
           let latestProgressChars = 0;
           let streamClosed = false;
           const safeEmit = (event: StreamEvent) => {
@@ -590,6 +601,12 @@ export async function POST(req: NextRequest) {
             } catch {
               streamClosed = true;
             }
+          };
+
+          let decisionSeq = 0;
+          const emitDecision = (label: string, detail?: string) => {
+            decisionSeq += 1;
+            safeEmit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
           };
 
           const heartbeatTimer = setInterval(() => {
@@ -630,7 +647,12 @@ export async function POST(req: NextRequest) {
             let lastError: unknown = null;
 
             for (let i = 0; i < candidateModels.length; i++) {
+              if (streamClosed) return;
               const modelName = candidateModels[i];
+              latestProgressChars = 0;
+              if (i > 0) {
+                safeEmit({ type: 'reset' });
+              }
               emitDecision('Querying model', getModelLabel(modelName));
 
               try {
@@ -691,22 +713,71 @@ export async function POST(req: NextRequest) {
                 };
 
                 const consumeStream = async (messageInput: string | Array<string | Part>) => {
-                  const streamResult = await chat.sendMessageStream(messageInput);
-                  for await (const chunk of streamResult.stream) {
-                    const chunkText = chunk.text();
-                    if (!chunkText) continue;
-                    fullText += chunkText;
-                    latestProgressChars = fullText.length;
-                    scanDecisions();
-                    const now = Date.now();
-                    if (now - lastProgressEmit >= 120) {
-                      lastProgressEmit = now;
-                      safeEmit({ type: 'progress', chars: fullText.length });
-                    }
+                  const remainingMs = requestStartMs + SOFT_STREAM_DEADLINE_MS - Date.now();
+                  if (remainingMs <= 2_000 && fullText.length > 0) {
+                    return null;
                   }
-                  latestProgressChars = fullText.length;
-                  safeEmit({ type: 'progress', chars: fullText.length });
-                  return await streamResult.response;
+
+                  const streamAbort = new AbortController();
+                  let abortedForDeadline = false;
+                  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+                  const deadlineTimer = setTimeout(() => {
+                    if (fullText.length > 0) {
+                      abortedForDeadline = true;
+                    }
+                    streamAbort.abort();
+                  }, Math.max(3_000, remainingMs));
+
+                  const resetIdleTimer = (ms: number) => {
+                    if (idleTimer) clearTimeout(idleTimer);
+                    idleTimer = setTimeout(() => {
+                      streamAbort.abort();
+                    }, ms);
+                  };
+
+                  resetIdleTimer(22_000);
+                  let pendingDelta = '';
+
+                  const flushDelta = (force = false) => {
+                    const now = Date.now();
+                    if (!force && now - lastProgressEmit < 120) return;
+                    lastProgressEmit = now;
+                    if (pendingDelta) {
+                      safeEmit({ type: 'chunk', delta: pendingDelta });
+                      pendingDelta = '';
+                    }
+                    safeEmit({ type: 'progress', chars: fullText.length });
+                  };
+
+                  try {
+                    const streamResult = await chat.sendMessageStream(messageInput, {
+                      signal: streamAbort.signal,
+                    });
+                    for await (const chunk of streamResult.stream) {
+                      if (streamClosed) break;
+                      resetIdleTimer(18_000);
+                      const chunkText = chunk.text();
+                      if (!chunkText) continue;
+                      fullText += chunkText;
+                      pendingDelta += chunkText;
+                      latestProgressChars = fullText.length;
+                      scanDecisions();
+                      flushDelta(false);
+                    }
+                    latestProgressChars = fullText.length;
+                    flushDelta(true);
+                    return await streamResult.response;
+                  } catch (streamErr) {
+                    flushDelta(true);
+                    if (abortedForDeadline && fullText.length > 0) {
+                      emitDecision('Finalizing generated output');
+                      return null;
+                    }
+                    throw streamErr;
+                  } finally {
+                    if (idleTimer) clearTimeout(idleTimer);
+                    clearTimeout(deadlineTimer);
+                  }
                 };
 
                 let response = await consumeStream(userParts);
@@ -714,8 +785,10 @@ export async function POST(req: NextRequest) {
                 const maxContinues = 1;
 
                 while (
+                  response &&
                   continues < maxContinues &&
-                  fullText.length < 50_000 &&
+                  fullText.length < 35_000 &&
+                  Date.now() - requestStartMs < 32_000 &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
                     (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
                 ) {
@@ -734,7 +807,8 @@ export async function POST(req: NextRequest) {
                   fullText,
                   resolvedApiKey,
                   resolvedImgbbKey,
-                  emitDecision
+                  emitDecision,
+                  requestStartMs + FINALIZE_DEADLINE_MS
                 );
                 fullText = resolvedImgResult.text;
 
@@ -749,7 +823,14 @@ export async function POST(req: NextRequest) {
                 return;
               } catch (err: unknown) {
                 lastError = err;
-                if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
+                console.error(`Model ${modelName} stream failed:`, err);
+                const remainingBudget = requestStartMs + SOFT_STREAM_DEADLINE_MS - Date.now();
+                if (
+                  !streamClosed &&
+                  remainingBudget > 10_000 &&
+                  isFallbackEligibleError(err) &&
+                  i + 1 < candidateModels.length
+                ) {
                   emitDecision('Model unavailable, trying fallback', getModelLabel(candidateModels[i + 1]));
                   continue;
                 }
@@ -815,7 +896,7 @@ export async function POST(req: NextRequest) {
           history: formattedHistory,
         });
 
-        let result = await chat.sendMessage(nonStreamUserParts);
+        let result = await chat.sendMessage(nonStreamUserParts, { timeout: 45_000 });
         let response = result.response;
         let text = response.text();
         let fullText = text;
@@ -828,7 +909,7 @@ export async function POST(req: NextRequest) {
           (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
             (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
         ) {
-          result = await chat.sendMessage(CONTINUE_PROMPT);
+          result = await chat.sendMessage(CONTINUE_PROMPT, { timeout: 45_000 });
           response = result.response;
           text = response.text();
           if (!text.trim()) break;

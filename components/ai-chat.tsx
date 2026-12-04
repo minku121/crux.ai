@@ -517,6 +517,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       const decoder = new TextDecoder();
       let buffer = '';
       let rawContent = '';
+      let streamedText = '';
       let receivedDone = false;
       let modelUsed: string | undefined;
       let generatedImageLinks: Array<{ path: string; url: string }> = [];
@@ -527,6 +528,8 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
         const evt = JSON.parse(trimmedLine) as
           | { type: 'decision'; id: string; label: string; detail?: string }
           | { type: 'progress'; chars: number }
+          | { type: 'chunk'; delta: string }
+          | { type: 'reset' }
           | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
           | {
             type: 'done';
@@ -542,6 +545,10 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
           setStreamDecisions([...collectedDecisions]);
         } else if (evt.type === 'progress') {
           setStreamChars(evt.chars);
+        } else if (evt.type === 'chunk') {
+          streamedText += evt.delta;
+        } else if (evt.type === 'reset') {
+          streamedText = '';
         } else if (evt.type === 'uploaded_images') {
           setMessages((prev) =>
             prev.map((m) => (m.id === userMessageId ? { ...m, hostedImageUrls: evt.images } : m))
@@ -578,9 +585,21 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       }
 
       if (!receivedDone) {
-        throw new AssistantApiError(
-          'Response timed out before finishing. Try a smaller prompt or split the request into steps.'
-        );
+        const trimmedStreamed = streamedText.trim();
+        if (
+          trimmedStreamed.length > 0 &&
+          (/<(?:crux|bolt)Artifact\b/i.test(trimmedStreamed) || trimmedStreamed.length >= 200)
+        ) {
+          rawContent = streamedText;
+          if (/<cruxArtifact\b/i.test(rawContent) && !/<\/cruxArtifact>/i.test(rawContent)) {
+            rawContent += '\n</cruxArtifact>';
+          }
+          modelUsed = getModelLabel(model);
+        } else {
+          throw new AssistantApiError(
+            'Response timed out before finishing. Try a smaller prompt or split the request into steps.'
+          );
+        }
       }
 
       const parsed = parseCruxArtifactResponse(rawContent);
