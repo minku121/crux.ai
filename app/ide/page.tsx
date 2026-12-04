@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { FileExplorer } from '@/components/file-explorer';
 import { CodeEditor } from '@/components/code-editor';
@@ -69,6 +69,10 @@ export default function IDEPage() {
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [shellCommands, setShellCommands] = useState<string[]>([]);
   const [shellBatchId, setShellBatchId] = useState(0);
+  const workspaceStackRef = useRef<ConcreteStack | null>(null);
+  const filesRef = useRef<ProjectFiles>({});
+  workspaceStackRef.current = workspaceStack;
+  filesRef.current = files;
 
   const {
     webcontainer,
@@ -113,33 +117,40 @@ export default function IDEPage() {
         return;
       }
 
-      const nextStack = detectedStack || detectProjectStack(generatedFiles);
-      const stackChanged = workspaceStack !== null && nextStack !== workspaceStack;
-
+      const prevFiles = filesRef.current;
+      const prevStack = workspaceStackRef.current;
+      const combined = { ...prevFiles, ...generatedFiles };
+      const nextStack = detectedStack || detectProjectStack(combined);
+      const stackChanged = prevStack !== null && nextStack !== prevStack;
       const hasRootEntry = Boolean(
         generatedFiles['index.html'] ||
-        generatedFiles['package.json'] ||
-        generatedFiles['server.js'] ||
-        generatedFiles['app/page.tsx']
+          generatedFiles['package.json'] ||
+          generatedFiles['server.js'] ||
+          generatedFiles['app/page.tsx']
       );
 
-      if (workspaceStack === null || (stackChanged && hasRootEntry)) {
-        setFiles(generatedFiles);
-      } else {
-        setFiles((prev) => ({ ...prev, ...generatedFiles }));
-      }
+      const shouldReplaceProject =
+        Object.keys(prevFiles).length === 0 ||
+        (stackChanged && hasRootEntry && Boolean(commands && commands.length > 0));
 
+      const nextFiles = shouldReplaceProject ? generatedFiles : combined;
+      filesRef.current = nextFiles;
+      workspaceStackRef.current = nextStack;
+
+      setFiles(nextFiles);
       setWorkspaceStack(nextStack);
 
-      const primary = pickPrimaryFile(generatedFiles);
+      const primary = pickPrimaryFile(nextFiles);
       if (primary) {
         setActiveFile(primary);
       }
     },
-    [workspaceStack]
+    []
   );
 
   const handleClearWorkspace = () => {
+    filesRef.current = {};
+    workspaceStackRef.current = null;
     setFiles({});
     setActiveFile(null);
     setWorkspaceStack(null);

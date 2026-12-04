@@ -392,6 +392,8 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
   const userCancelledRef = useRef(false);
+  const onGenerateFilesRef = useRef(onGenerateFiles);
+  onGenerateFilesRef.current = onGenerateFiles;
 
   useEffect(() => {
     try {
@@ -565,8 +567,8 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
       }
 
       if (Object.keys(changedFiles).length > 0) {
-        // Apply newly completed files immediately; shell commands run once generation completes
-        onGenerateFiles(changedFiles, [], checkpoint.stack);
+        // Apply all completed files generated in this turn so far; shell commands run once generation completes
+        onGenerateFilesRef.current({ ...turnGeneratedFiles }, [], lastInferredStack || checkpoint.stack);
       }
 
       return checkpoint;
@@ -887,7 +889,7 @@ export function AIChat({ files, selectedStack, onStackChange, onGenerateFiles, o
         setMessages((prev) => [...prev, assistantMessage]);
 
         if (generatedPaths.length > 0 || mergedShellCommands.length > 0) {
-          onGenerateFiles(mergedFiles, mergedShellCommands, parsed.stack || lastInferredStack);
+          onGenerateFilesRef.current(mergedFiles, mergedShellCommands, parsed.stack || lastInferredStack);
           setAppliedMessageIds((prev) => new Set([...prev, assistantId]));
         }
         return;
