@@ -8,10 +8,6 @@ import {
   type TechStack,
 } from '@/lib/parse-artifact';
 import { uploadBase64ToImgBB } from '@/lib/imgbb';
-import { getModelLabel } from '@/lib/models';
-
-export const maxDuration = 60;
-export const dynamic = 'force-dynamic';
 
 interface ChatHistoryItem {
   role: 'user' | 'assistant' | 'model';
@@ -44,8 +40,6 @@ interface RequestBody {
 type StreamEvent =
   | { type: 'decision'; id: string; label: string; detail?: string }
   | { type: 'progress'; chars: number }
-  | { type: 'chunk'; delta: string }
-  | { type: 'reset' }
   | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
   | {
       type: 'done';
@@ -57,30 +51,32 @@ type StreamEvent =
   | { type: 'error'; error: string; code?: string };
 
 function isFallbackEligibleError(err: unknown): boolean {
-  const classified = classifyError(err);
-  if (
-    classified.code === 'INVALID_API_KEY' ||
-    classified.code === 'CONTENT_BLOCKED' ||
-    classified.code === 'CONTEXT_TOO_LARGE'
-  ) {
-    return false;
-  }
-  return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('404') ||
+    msg.includes('503') ||
+    msg.includes('not found') ||
+    msg.includes('not supported') ||
+    msg.includes('no longer available') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded')
+  );
 }
 
 function classifyError(error: unknown): { message: string; code: string; status: number } {
-  const raw = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  const raw = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
 
   if (
     raw.includes('api_key_invalid') ||
     raw.includes('api key not valid') ||
-    raw.includes('permission_denied') ||
-    raw.includes('unauthenticated') ||
     raw.includes('401') ||
-    raw.includes('403')
+    raw.includes('403') ||
+    raw.includes('permission_denied') ||
+    raw.includes('unauthenticated')
   ) {
     return {
-      message: 'API key issue. Please check or update your Gemini API key in Settings.',
+      message: 'Access key is missing or invalid. Please check your key in Settings.',
       code: 'INVALID_API_KEY',
       status: 401,
     };
@@ -94,7 +90,7 @@ function classifyError(error: unknown): { message: string; code: string; status:
     raw.includes('too many requests')
   ) {
     return {
-      message: 'Usage limit reached. Please wait a moment or try switching models in Settings.',
+      message: 'Usage limit reached. Please wait a moment and try again.',
       code: 'RATE_LIMIT',
       status: 429,
     };
@@ -103,30 +99,18 @@ function classifyError(error: unknown): { message: string; code: string; status:
   if (
     raw.includes('503') ||
     raw.includes('502') ||
-    raw.includes('500') ||
-    raw.includes('overloaded') ||
+    raw.includes('504') ||
     raw.includes('unavailable') ||
+    raw.includes('overloaded') ||
     raw.includes('high demand') ||
-    raw.includes('internal') ||
-    raw.includes('bad gateway')
+    raw.includes('timeout') ||
+    raw.includes('fetch failed') ||
+    raw.includes('econnreset')
   ) {
     return {
-      message: 'Service is temporarily busy. Please try again in a few seconds.',
-      code: 'SERVICE_UNAVAILABLE',
+      message: 'Crux AI is temporarily busy. Please try again in a few seconds.',
+      code: 'SERVICE_BUSY',
       status: 503,
-    };
-  }
-
-  if (
-    raw.includes('404') ||
-    raw.includes('not found') ||
-    raw.includes('not supported') ||
-    raw.includes('no longer available')
-  ) {
-    return {
-      message: 'Selected model is currently unavailable. Try another model in Settings.',
-      code: 'MODEL_UNAVAILABLE',
-      status: 404,
     };
   }
 
@@ -137,62 +121,49 @@ function classifyError(error: unknown): { message: string; code: string; status:
     raw.includes('blocked')
   ) {
     return {
-      message: 'This request could not be completed by content filters. Try rephrasing your prompt.',
+      message: 'Unable to fulfill that request. Please rephrase and try again.',
       code: 'CONTENT_BLOCKED',
       status: 400,
     };
   }
 
-  if (
-    raw.includes('413') ||
-    raw.includes('too large') ||
-    raw.includes('token') ||
-    raw.includes('context length') ||
-    raw.includes('exceeds')
-  ) {
+  if (raw.includes('413') || raw.includes('too large') || raw.includes('context length')) {
     return {
-      message: 'Request is too large for the current context. Try removing attachments or starting a new chat.',
-      code: 'CONTEXT_TOO_LARGE',
-      status: 413,
-    };
-  }
-
-  if (
-    raw.includes('timeout') ||
-    raw.includes('timed out') ||
-    raw.includes('504') ||
-    raw.includes('aborted') ||
-    raw.includes('terminated') ||
-    raw.includes('error reading from the stream') ||
-    raw.includes('failed to parse stream') ||
-    raw.includes('error parsing json') ||
-    raw.includes('socket') ||
-    raw.includes('epipe') ||
-    raw.includes('fetch failed') ||
-    raw.includes('econn') ||
-    raw.includes('enotfound') ||
-    raw.includes('network')
-  ) {
-    return {
-      message: 'Connection issue while contacting the assistant. Please try again.',
-      code: 'NETWORK_ERROR',
-      status: 504,
+      message: 'Request is too large. Try shortening your prompt or removing extra attachments.',
+      code: 'REQUEST_TOO_LARGE',
+      status: 400,
     };
   }
 
   return {
-    message: 'Something went wrong while generating a response. Please try again.',
+    message: 'Something went wrong while generating your response. Please try again.',
     code: 'AI_ERROR',
     status: 500,
   };
 }
 
-const DEFAULT_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-flash-latest',
-  'gemini-3.6-flash',
-];
+const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
+  'crux-fast': {
+    label: 'Crux Fast',
+    models: ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.5-flash'],
+  },
+  'crux-simple': {
+    label: 'Crux Simple',
+    models: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'],
+  },
+  'crux-advance': {
+    label: 'Crux Advance',
+    models: ['gemini-pro-latest', 'gemini-3.6-flash', 'gemini-3.5-flash'],
+  },
+};
+
+function resolveModelTier(requested?: string): { tierId: string; label: string; models: string[] } {
+  const key = requested?.trim().toLowerCase() || '';
+  if (key && CRUX_MODEL_TIERS[key]) {
+    return { tierId: key, ...CRUX_MODEL_TIERS[key] };
+  }
+  return { tierId: 'crux-simple', ...CRUX_MODEL_TIERS['crux-simple'] };
+}
 
 const IMAGE_GENERATION_MODELS = [
   'gemini-2.5-flash-image',
@@ -272,8 +243,7 @@ function createFallbackGradientPng(seedText: string): string {
 
 async function generateImageWithGemini(
   apiKey: string,
-  imagePrompt: string,
-  timeoutMs = 10_000
+  imagePrompt: string
 ): Promise<{ dataUrl: string; modelUsed?: string; isFallback: boolean }> {
   for (const imgModel of IMAGE_GENERATION_MODELS) {
     try {
@@ -291,7 +261,6 @@ async function generateImageWithGemini(
               responseModalities: ['TEXT', 'IMAGE'],
             },
           }),
-          signal: AbortSignal.timeout(timeoutMs),
         }
       );
 
@@ -329,56 +298,38 @@ async function resolveImageActionsInText(
   rawText: string,
   apiKey: string,
   imgbbKey: string,
-  onDecision?: (label: string, detail?: string) => void,
-  deadlineAtMs?: number
+  onDecision?: (label: string, detail?: string) => void
 ): Promise<{ text: string; hostedLinks: HostedImageLink[] }> {
-  const imageTagRegex = /<(?:crux|bolt)Action\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/(?:crux|bolt)Action>/gi;
-  const matches = Array.from(rawText.matchAll(imageTagRegex)).slice(0, 3);
+  const imageTagRegex = /<boltAction\b([^>]*\btype=["']image["'][^>]*)>([\s\S]*?)<\/boltAction>/gi;
+  const matches = Array.from(rawText.matchAll(imageTagRegex));
   if (matches.length === 0) return { text: rawText, hostedLinks: [] };
-
-  const remainingMs = deadlineAtMs ? deadlineAtMs - Date.now() : 20_000;
-  const skipRemoteImages = deadlineAtMs !== undefined && remainingMs < 5_000;
-  const perImageTimeoutMs = deadlineAtMs
-    ? Math.min(10_000, Math.max(3_000, remainingMs - 2_000))
-    : 10_000;
-
-  const results = await Promise.all(
-    matches.map(async (match) => {
-      const fullTag = match[0];
-      const attrs = match[1];
-      const promptBody = match[2].trim();
-      const pathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
-      const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
-
-      onDecision?.(`Generating image ${filePath}`);
-      const generated = skipRemoteImages
-        ? { dataUrl: createFallbackGradientPng(promptBody || `Visual asset for ${filePath}`), isFallback: true }
-        : await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`, perImageTimeoutMs);
-      onDecision?.(
-        generated.isFallback ? `Generated fallback image ${filePath}` : `Generated image ${filePath}`,
-        generated.modelUsed ? getModelLabel(generated.modelUsed) : undefined
-      );
-
-      let hostedLink: HostedImageLink | null = null;
-      const timeLeftForImgbb = deadlineAtMs ? deadlineAtMs - Date.now() : 15_000;
-      if (imgbbKey && !generated.isFallback && timeLeftForImgbb > 3_500) {
-        const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
-        if (uploaded) {
-          hostedLink = { path: filePath, url: uploaded.url };
-          onDecision?.(`Hosted ${filePath} on ImgBB`, uploaded.url);
-        }
-      }
-
-      const replacement = `<cruxAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</cruxAction>`;
-      return { fullTag, replacement, hostedLink };
-    })
-  );
 
   let updated = rawText;
   const hostedLinks: HostedImageLink[] = [];
-  for (const r of results) {
-    updated = updated.replace(r.fullTag, r.replacement);
-    if (r.hostedLink) hostedLinks.push(r.hostedLink);
+
+  for (const match of matches.slice(0, 6)) {
+    const fullTag = match[0];
+    const attrs = match[1];
+    const promptBody = match[2].trim();
+    const pathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+    const filePath = pathMatch?.[1]?.trim() || 'public/images/generated.png';
+
+    onDecision?.(`Generating image ${filePath}`);
+    const generated = await generateImageWithGemini(apiKey, promptBody || `Visual asset for ${filePath}`);
+    onDecision?.(
+      generated.isFallback ? `Prepared fallback visual ${filePath}` : `Generated image ${filePath}`
+    );
+
+    if (imgbbKey && !generated.isFallback) {
+      const uploaded = await uploadBase64ToImgBB(generated.dataUrl, imgbbKey, filePath.split('/').pop());
+      if (uploaded) {
+        hostedLinks.push({ path: filePath, url: uploaded.url });
+        onDecision?.(`Hosted ${filePath} on ImgBB`, uploaded.url);
+      }
+    }
+
+    const replacement = `<boltAction type="file" filePath="${filePath}" encoding="base64">${generated.dataUrl}</boltAction>`;
+    updated = updated.replace(fullTag, replacement);
   }
 
   return { text: updated, hostedLinks };
@@ -388,37 +339,37 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   switch (stack) {
     case 'html':
       return `TARGET STACK: Vanilla HTML + CSS + JavaScript ONLY.
-- Set stack="html" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="html">.
+- Set stack="html" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="html">.
 - Do NOT use React, Vite, TypeScript, JSX, or npm/package.json.
 - Generate clean, self-contained vanilla files: index.html, styles.css, script.js (linked via <link rel="stylesheet" href="styles.css"> and <script src="script.js"></script>).`;
 
     case 'react':
       return `TARGET STACK: React + Vite + TypeScript + Tailwind CSS.
-- Set stack="react" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="react">.
+- Set stack="react" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="react">.
 - Use React 18 functional components, Tailwind CSS classes, and lucide-react icons.
 - Use ONLY real, verified npm version ranges in package.json (for example: "react": "^18.3.1", "react-dom": "^18.3.1", "lucide-react": "^0.454.0", "vite": "^5.4.2", "@vitejs/plugin-react": "^4.3.1", "@types/react": "^18.3.0", "@types/react-dom": "^18.3.0", "tailwindcss": "^3.4.1", "postcss": "^8.4.35", "autoprefixer": "^10.4.18", "typescript": "^5.5.3"). NEVER guess nonexistent patch versions like .12 on @types/react-dom.
 - Include package.json ("scripts": { "dev": "vite --host", "build": "vite build" }), vite.config.ts, index.html, src/main.tsx, src/index.css, and src/App.tsx (plus modular src/components/* files).
 - Include clean shell commands at the end:
-  <cruxAction type="shell">npm install</cruxAction>
-  <cruxAction type="shell">npm run dev</cruxAction>`;
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm run dev</boltAction>`;
 
     case 'nextjs':
       return `TARGET STACK: Next.js (App Router) + TypeScript + Tailwind CSS.
-- Set stack="nextjs" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="nextjs">.
+- Set stack="nextjs" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="nextjs">.
 - Include package.json (with next, react, react-dom, tailwindcss, lucide-react, "scripts": { "dev": "next dev", "build": "next build", "start": "next start" }), app/layout.tsx, app/globals.css, and app/page.tsx (plus any components or app/api/* routes).
 - Mark interactive client components with 'use client'; at the top.
 - Include clean shell commands:
-  <cruxAction type="shell">npm install</cruxAction>
-  <cruxAction type="shell">npm run dev</cruxAction>`;
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm run dev</boltAction>`;
 
     case 'node':
       return `TARGET STACK: Node.js (+ Express if web/API server).
-- Set stack="node" on the <cruxArtifact> tag: <cruxArtifact id="..." title="..." stack="node">.
+- Set stack="node" on the <boltArtifact> tag: <boltArtifact id="..." title="..." stack="node">.
 - Use pure-JS packages compatible with WebContainer (e.g., express, cors, uuid — NEVER sqlite3/bcrypt/sharp native bindings).
 - Include package.json with dependencies and "scripts": { "dev": "node server.js", "start": "node server.js" }, plus server.js (or index.js), and public/index.html if the app has a web frontend.
 - ALWAYS include explicit shell commands at the end (one command per tag):
-  <cruxAction type="shell">npm install</cruxAction>
-  <cruxAction type="shell">npm start</cruxAction>`;
+  <boltAction type="shell">npm install</boltAction>
+  <boltAction type="shell">npm start</boltAction>`;
 
     case 'auto':
     default:
@@ -429,8 +380,8 @@ function getStackInstruction(stack: TechStack = 'auto'): string {
   - Choose "nextjs" (Next.js App Router + Tailwind) when the user asks for Next.js, multi-page SSR/App Router apps, or full-stack React with API routes.
   - Choose "node" (Node.js / Express) when the user asks for a backend server, REST API, CLI tool, or Node.js script (include public/index.html if a UI is helpful).
 - If the user is asking for an incremental change to the existing <current_workspace_files>, keep the existing stack unless they ask to switch.
-- ALWAYS declare your chosen stack on the opening tag: <cruxArtifact id="..." title="..." stack="html|react|nextjs|node">.
-- ALWAYS output all root entry files required for your chosen stack AND clean <cruxAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
+- ALWAYS declare your chosen stack on the opening tag: <boltArtifact id="..." title="..." stack="html|react|nextjs|node">.
+- ALWAYS output all root entry files required for your chosen stack AND clean <boltAction type="shell"> commands (npm install, npm run dev / npm start) when using package.json.`;
   }
 }
 
@@ -442,13 +393,13 @@ ${BASE_PROMPT}
 ${getStackInstruction(stack)}
 
 CRITICAL RESPONSE RULES:
-- Wrap all generated or updated files and shell commands inside a single <cruxArtifact id="project-update" title="..." stack="...">...</cruxArtifact>.
-- Every code/text/SVG file must use <cruxAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</cruxAction>.
-- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <cruxAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</cruxAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
-- For vector logos, icons, and diagrams, emit <cruxAction type="file" filePath="public/logo.svg">...</cruxAction> with inline SVG markup.
-- Never put markdown \`\`\` fences inside <cruxAction> tags.
+- Wrap all generated or updated files and shell commands inside a single <boltArtifact id="project-update" title="..." stack="...">...</boltArtifact>.
+- Every code/text/SVG file must use <boltAction type="file" filePath="relative/path.ext">FULL_FILE_CONTENT</boltAction>.
+- For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <boltAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</boltAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
+- For vector logos, icons, and diagrams, emit <boltAction type="file" filePath="public/logo.svg">...</boltAction> with inline SVG markup.
+- Never put markdown \`\`\` fences inside <boltAction> tags.
 - Always provide complete, runnable code with no TODOs or truncated placeholders.
-- Keep explanations concise outside the <cruxArtifact> tag.`;
+- Keep explanations concise outside the <boltArtifact> tag.`;
 }
 
 function buildFilesContext(currentFiles?: Record<string, { content: string; language?: string }>): string {
@@ -532,8 +483,7 @@ export async function POST(req: NextRequest) {
     if (!resolvedApiKey) {
       return NextResponse.json(
         {
-          error:
-            'No Gemini API key configured. Add GEMINI_API_KEY to .env.local or paste your key in the AI Assistant settings.',
+          error: 'Access key is not configured. Add your key in Settings to continue.',
           code: 'MISSING_API_KEY',
         },
         { status: 400 }
@@ -571,14 +521,10 @@ export async function POST(req: NextRequest) {
       ];
     };
 
-    const candidateModels = body.model?.trim()
-      ? [body.model.trim(), ...DEFAULT_MODELS.filter((m) => m !== body.model?.trim())]
-      : DEFAULT_MODELS;
+    const selectedTier = resolveModelTier(body.model);
+    const candidateModels = selectedTier.models;
 
     if (body.stream) {
-      const requestStartMs = Date.now();
-      const SOFT_STREAM_DEADLINE_MS = 50_000;
-      const FINALIZE_DEADLINE_MS = 55_000;
       const encoder = new TextEncoder();
       const workspaceFileCount = body.currentFiles
         ? Object.keys(body.currentFiles).filter(
@@ -592,26 +538,11 @@ export async function POST(req: NextRequest) {
             controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
           };
 
-          let latestProgressChars = 0;
-          let streamClosed = false;
-          const safeEmit = (event: StreamEvent) => {
-            if (streamClosed) return;
-            try {
-              emit(event);
-            } catch {
-              streamClosed = true;
-            }
-          };
-
           let decisionSeq = 0;
           const emitDecision = (label: string, detail?: string) => {
             decisionSeq += 1;
-            safeEmit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
+            emit({ type: 'decision', id: `d-${decisionSeq}`, label, detail });
           };
-
-          const heartbeatTimer = setInterval(() => {
-            safeEmit({ type: 'progress', chars: latestProgressChars });
-          }, 2500);
 
           try {
             const contextParts = [
@@ -623,37 +554,28 @@ export async function POST(req: NextRequest) {
 
             const uploadedUserImages: Array<{ name: string; url: string }> = [];
             if (validImages.length > 0 && resolvedImgbbKey) {
-              emitDecision(`Uploading ${validImages.length} image${validImages.length === 1 ? '' : 's'} to ImgBB`);
-              const uploads = await Promise.all(
-                validImages.map(async (img, idx) => {
-                  const imgName = img.name || `image-${idx + 1}`;
-                  const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
-                  return uploaded ? { name: imgName, url: uploaded.url } : null;
-                })
-              );
-              for (const u of uploads) {
-                if (u) {
-                  uploadedUserImages.push(u);
-                  emitDecision(`ImgBB ready: ${u.name}`, u.url);
+              for (let idx = 0; idx < validImages.length; idx++) {
+                const img = validImages[idx];
+                const imgName = img.name || `image-${idx + 1}`;
+                emitDecision(`Uploading ${imgName} to ImgBB`);
+                const uploaded = await uploadBase64ToImgBB(img.data, resolvedImgbbKey, imgName);
+                if (uploaded) {
+                  uploadedUserImages.push({ name: imgName, url: uploaded.url });
+                  emitDecision(`ImgBB ready: ${imgName}`, uploaded.url);
                 }
               }
               if (uploadedUserImages.length > 0) {
-                safeEmit({ type: 'uploaded_images', images: uploadedUserImages });
+                emit({ type: 'uploaded_images', images: uploadedUserImages });
               }
             }
 
             const userParts = buildUserParts(uploadedUserImages);
 
+            emitDecision('Selected model', selectedTier.label);
             let lastError: unknown = null;
 
             for (let i = 0; i < candidateModels.length; i++) {
-              if (streamClosed) return;
               const modelName = candidateModels[i];
-              latestProgressChars = 0;
-              if (i > 0) {
-                safeEmit({ type: 'reset' });
-              }
-              emitDecision('Querying model', getModelLabel(modelName));
 
               try {
                 const model = genAI.getGenerativeModel({
@@ -673,7 +595,7 @@ export async function POST(req: NextRequest) {
 
                 const scanDecisions = () => {
                   if (!detectedArtifact) {
-                    const artifactMatch = fullText.match(/<(?:crux|bolt)Artifact\b([^>]*)>/i);
+                    const artifactMatch = fullText.match(/<boltArtifact\b([^>]*)>/i);
                     if (artifactMatch) {
                       detectedArtifact = true;
                       const attrs = artifactMatch[1];
@@ -686,7 +608,7 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const fileRegex = /<(?:crux|bolt)Action\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
+                  const fileRegex = /<boltAction\b[^>]*type=["'](?:file|image)["'][^>]*>/gi;
                   let match: RegExpExecArray | null;
                   while ((match = fileRegex.exec(fullText)) !== null) {
                     const pathMatch = match[0].match(/filePath=["']([^"']+)["']/i);
@@ -698,12 +620,10 @@ export async function POST(req: NextRequest) {
                     }
                   }
 
-                  const shellMatches = fullText.match(
-                    /<(?:crux|bolt)Action\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/(?:crux|bolt)Action>/gi
-                  );
+                  const shellMatches = fullText.match(/<boltAction\b[^>]*type=["']shell["'][^>]*>([\s\S]*?)<\/boltAction>/gi);
                   if (shellMatches && shellMatches.length > seenShellCommands) {
                     for (let s = seenShellCommands; s < shellMatches.length; s++) {
-                      const cmd = shellMatches[s].replace(/<\/?(?:crux|bolt)Action[^>]*>/gi, '').trim();
+                      const cmd = shellMatches[s].replace(/<\/?boltAction[^>]*>/gi, '').trim();
                       if (cmd) {
                         emitDecision('Queued shell command', cmd);
                       }
@@ -713,84 +633,30 @@ export async function POST(req: NextRequest) {
                 };
 
                 const consumeStream = async (messageInput: string | Array<string | Part>) => {
-                  const remainingMs = requestStartMs + SOFT_STREAM_DEADLINE_MS - Date.now();
-                  if (remainingMs <= 2_000 && fullText.length > 0) {
-                    return null;
-                  }
-
-                  const streamAbort = new AbortController();
-                  let abortedForDeadline = false;
-                  let idleTimer: ReturnType<typeof setTimeout> | undefined;
-                  const deadlineTimer = setTimeout(() => {
-                    if (fullText.length > 0) {
-                      abortedForDeadline = true;
-                    }
-                    streamAbort.abort();
-                  }, Math.max(3_000, remainingMs));
-
-                  const resetIdleTimer = (ms: number) => {
-                    if (idleTimer) clearTimeout(idleTimer);
-                    idleTimer = setTimeout(() => {
-                      streamAbort.abort();
-                    }, ms);
-                  };
-
-                  resetIdleTimer(22_000);
-                  let pendingDelta = '';
-
-                  const flushDelta = (force = false) => {
+                  const streamResult = await chat.sendMessageStream(messageInput);
+                  for await (const chunk of streamResult.stream) {
+                    const chunkText = chunk.text();
+                    if (!chunkText) continue;
+                    fullText += chunkText;
+                    scanDecisions();
                     const now = Date.now();
-                    if (!force && now - lastProgressEmit < 120) return;
-                    lastProgressEmit = now;
-                    if (pendingDelta) {
-                      safeEmit({ type: 'chunk', delta: pendingDelta });
-                      pendingDelta = '';
+                    if (now - lastProgressEmit >= 120) {
+                      lastProgressEmit = now;
+                      emit({ type: 'progress', chars: fullText.length });
                     }
-                    safeEmit({ type: 'progress', chars: fullText.length });
-                  };
-
-                  try {
-                    const streamResult = await chat.sendMessageStream(messageInput, {
-                      signal: streamAbort.signal,
-                    });
-                    for await (const chunk of streamResult.stream) {
-                      if (streamClosed) break;
-                      resetIdleTimer(18_000);
-                      const chunkText = chunk.text();
-                      if (!chunkText) continue;
-                      fullText += chunkText;
-                      pendingDelta += chunkText;
-                      latestProgressChars = fullText.length;
-                      scanDecisions();
-                      flushDelta(false);
-                    }
-                    latestProgressChars = fullText.length;
-                    flushDelta(true);
-                    return await streamResult.response;
-                  } catch (streamErr) {
-                    flushDelta(true);
-                    if (abortedForDeadline && fullText.length > 0) {
-                      emitDecision('Finalizing generated output');
-                      return null;
-                    }
-                    throw streamErr;
-                  } finally {
-                    if (idleTimer) clearTimeout(idleTimer);
-                    clearTimeout(deadlineTimer);
                   }
+                  emit({ type: 'progress', chars: fullText.length });
+                  return await streamResult.response;
                 };
 
                 let response = await consumeStream(userParts);
                 let continues = 0;
-                const maxContinues = 1;
+                const maxContinues = 3;
 
                 while (
-                  response &&
                   continues < maxContinues &&
-                  fullText.length < 35_000 &&
-                  Date.now() - requestStartMs < 32_000 &&
                   (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-                    (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
+                    (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
                 ) {
                   emitDecision('Continuing output', `pass ${continues + 2}`);
                   const prevLen = fullText.length;
@@ -799,64 +665,44 @@ export async function POST(req: NextRequest) {
                   continues++;
                 }
 
-                if (/<cruxArtifact\b/i.test(fullText) && !/<\/cruxArtifact>/i.test(fullText)) {
-                  fullText += '\n</cruxArtifact>';
-                }
-
                 const resolvedImgResult = await resolveImageActionsInText(
                   fullText,
                   resolvedApiKey,
                   resolvedImgbbKey,
-                  emitDecision,
-                  requestStartMs + FINALIZE_DEADLINE_MS
+                  emitDecision
                 );
                 fullText = resolvedImgResult.text;
 
-                safeEmit({
+                emit({
                   type: 'done',
                   text: fullText,
-                  model: getModelLabel(modelName) || 'Crux Model',
+                  model: selectedTier.label,
                   requestedStack: stack,
                   generatedImageLinks:
                     resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
                 });
+                controller.close();
                 return;
               } catch (err: unknown) {
                 lastError = err;
-                console.error(`Model ${modelName} stream failed:`, err);
-                const remainingBudget = requestStartMs + SOFT_STREAM_DEADLINE_MS - Date.now();
-                if (
-                  !streamClosed &&
-                  remainingBudget > 10_000 &&
-                  isFallbackEligibleError(err) &&
-                  i + 1 < candidateModels.length
-                ) {
-                  emitDecision('Model unavailable, trying fallback', getModelLabel(candidateModels[i + 1]));
+                if (isFallbackEligibleError(err) && i + 1 < candidateModels.length) {
+                  emitDecision('Adjusting capacity', selectedTier.label);
                   continue;
                 }
                 throw err;
               }
             }
 
-            throw lastError || new Error('All configured Gemini models failed.');
+            throw lastError || new Error('All configured models failed.');
           } catch (error: unknown) {
-            console.error('Error in Gemini streaming API call:', error);
-            const classified = classifyError(error);
-            safeEmit({
+            console.error('Assistant streaming error:', error);
+            const { message, code } = classifyError(error);
+            emit({
               type: 'error',
-              error: classified.message,
-              code: classified.code,
+              error: message,
+              code,
             });
-          } finally {
-            clearInterval(heartbeatTimer);
-            if (!streamClosed) {
-              streamClosed = true;
-              try {
-                controller.close();
-              } catch {
-                // Already closed
-              }
-            }
+            controller.close();
           }
         },
       });
@@ -865,7 +711,6 @@ export async function POST(req: NextRequest) {
         headers: {
           'Content-Type': 'application/x-ndjson; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
-          'X-Accel-Buffering': 'no',
         },
       });
     }
@@ -896,20 +741,19 @@ export async function POST(req: NextRequest) {
           history: formattedHistory,
         });
 
-        let result = await chat.sendMessage(nonStreamUserParts, { timeout: 45_000 });
+        let result = await chat.sendMessage(nonStreamUserParts);
         let response = result.response;
         let text = response.text();
         let fullText = text;
 
         let continues = 0;
-        const maxContinues = 1;
+        const maxContinues = 3;
         while (
           continues < maxContinues &&
-          fullText.length < 50_000 &&
           (response.candidates?.[0]?.finishReason === 'MAX_TOKENS' ||
-            (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
+            (fullText.includes('<boltArtifact') && !fullText.includes('</boltArtifact>')))
         ) {
-          result = await chat.sendMessage(CONTINUE_PROMPT, { timeout: 45_000 });
+          result = await chat.sendMessage(CONTINUE_PROMPT);
           response = result.response;
           text = response.text();
           if (!text.trim()) break;
@@ -917,16 +761,12 @@ export async function POST(req: NextRequest) {
           continues++;
         }
 
-        if (/<cruxArtifact\b/i.test(fullText) && !/<\/cruxArtifact>/i.test(fullText)) {
-          fullText += '\n</cruxArtifact>';
-        }
-
         const resolvedImgResult = await resolveImageActionsInText(fullText, resolvedApiKey, resolvedImgbbKey);
         fullText = resolvedImgResult.text;
 
         return NextResponse.json({
           text: fullText,
-          model: getModelLabel(modelName) || 'Crux Model',
+          model: selectedTier.label,
           requestedStack: stack,
           uploadedImages: uploadedUserImages,
           generatedImageLinks: resolvedImgResult.hostedLinks,
@@ -940,17 +780,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    throw lastError || new Error('All configured Gemini models failed.');
+    throw lastError || new Error('All configured models failed.');
   } catch (error: unknown) {
-    console.error('Error in Gemini API call:', error);
-    const classified = classifyError(error);
+    console.error('Assistant API error:', error);
+    const { message, code, status } = classifyError(error);
 
     return NextResponse.json(
       {
-        error: classified.message,
-        code: classified.code,
+        error: message,
+        code,
       },
-      { status: classified.status }
+      { status }
     );
   }
 }

@@ -31,6 +31,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(result);
   } catch (err: unknown) {
     console.error('Upload image error:', err);
-    return NextResponse.json({ error: 'Unable to upload image right now.' }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to upload image.' }, { status: 500 });
   }
 }
