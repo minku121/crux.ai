@@ -22,6 +22,7 @@ export interface EnsureWebContainerOptions {
   files: ProjectFiles;
   shellCommands?: string[];
   shellBatchId?: number;
+  aiBatchId?: number;
   forceRestart?: boolean;
   forceInstall?: boolean;
   onFileChange?: (path: string, content: string) => void;
@@ -38,9 +39,12 @@ interface GlobalWebContainerStore {
   pendingRunOpts: EnsureWebContainerOptions | null;
   installedDepsSig: string | null;
   lastHandledBatchId: number;
+  lastHandledAiBatchId: number;
   lastSyncedFiles: ProjectFiles;
   activeProjectStack: AppType;
   pendingBackendRestart: boolean;
+  pendingConfigRestart: boolean;
+  pendingPreviewReload: boolean;
   listeners: Set<StateListener>;
   runtimeState: WebContainerRuntimeState;
 }
@@ -59,9 +63,12 @@ function getStore(): GlobalWebContainerStore {
       pendingRunOpts: null,
       installedDepsSig: null,
       lastHandledBatchId: 0,
+      lastHandledAiBatchId: 0,
       lastSyncedFiles: {},
       activeProjectStack: null,
       pendingBackendRestart: false,
+      pendingConfigRestart: false,
+      pendingPreviewReload: false,
       listeners: new Set<StateListener>(),
       runtimeState: {
         status: 'idle',
@@ -289,11 +296,21 @@ export async function syncFilesToWebContainer(wc: WebContainer, filesObj: Projec
  */
 export async function reconcileFilesToWebContainer(
   nextFiles: ProjectFiles
-): Promise<{ changedPaths: string[]; deletedPaths: string[]; backendCodeChanged: boolean }> {
+): Promise<{
+  changedPaths: string[];
+  deletedPaths: string[];
+  backendCodeChanged: boolean;
+  configChanged: boolean;
+}> {
   const store = getStore();
   const wc = store.instance;
   if (!wc) {
-    return { changedPaths: [], deletedPaths: [], backendCodeChanged: false };
+    return {
+      changedPaths: [],
+      deletedPaths: [],
+      backendCodeChanged: false,
+      configChanged: false,
+    };
   }
 
   const changedPaths: string[] = [];
@@ -327,16 +344,31 @@ export async function reconcileFilesToWebContainer(
 
   store.lastSyncedFiles = nextFiles;
 
+  const effectiveStack = store.activeProjectStack || detectAppType(nextFiles);
+  const touched = [...changedPaths, ...deletedPaths];
   const backendCodeChanged =
-    store.activeProjectStack === 'node' &&
-    (changedPaths.some((p) => /\.(js|mjs|cjs|ts)$/.test(p) && !p.startsWith('public/')) ||
-      deletedPaths.some((p) => /\.(js|mjs|cjs|ts)$/.test(p) && !p.startsWith('public/')));
+    effectiveStack === 'node' &&
+    touched.some((p) => /\.(js|mjs|cjs|ts)$/.test(p) && !p.startsWith('public/'));
+  const configChanged = touched.some((p) =>
+    /^(?:vite\.config|next\.config|tailwind\.config|postcss\.config|\.env)/.test(p)
+  );
 
   if (backendCodeChanged) {
     store.pendingBackendRestart = true;
   }
+  if (configChanged) {
+    store.pendingConfigRestart = true;
+  }
+  if (touched.length > 0) {
+    store.pendingPreviewReload = true;
+  }
 
-  return { changedPaths, deletedPaths, backendCodeChanged: backendCodeChanged || store.pendingBackendRestart };
+  return {
+    changedPaths,
+    deletedPaths,
+    backendCodeChanged: backendCodeChanged || store.pendingBackendRestart,
+    configChanged: configChanged || store.pendingConfigRestart,
+  };
 }
 
 export function detectAppType(projectFiles: ProjectFiles): AppType {
@@ -425,9 +457,12 @@ export async function resetWebContainerSession(): Promise<void> {
   store.pendingRunOpts = null;
   store.installedDepsSig = null;
   store.lastHandledBatchId = 0;
+  store.lastHandledAiBatchId = 0;
   store.lastSyncedFiles = {};
   store.activeProjectStack = null;
   store.pendingBackendRestart = false;
+  store.pendingConfigRestart = false;
+  store.pendingPreviewReload = false;
   setRuntimeState({ status: 'idle', url: null, appType: null, error: null, reloadToken: 0 });
 }
 
@@ -606,6 +641,7 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
     files,
     shellCommands = [],
     shellBatchId = 0,
+    aiBatchId = 0,
     forceRestart = false,
     forceInstall = false,
     onFileChange,
@@ -619,6 +655,7 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
     store.pendingRunOpts = {
       ...opts,
       shellBatchId: Math.max(prevPending?.shellBatchId || 0, shellBatchId),
+      aiBatchId: Math.max(prevPending?.aiBatchId || 0, aiBatchId),
       forceRestart: Boolean(prevPending?.forceRestart || forceRestart),
       forceInstall: Boolean(prevPending?.forceInstall || forceInstall),
     };
@@ -630,6 +667,7 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
   const depsChanged = store.installedDepsSig !== null && store.installedDepsSig !== depsSig;
   const stackChanged = store.activeProjectStack !== null && detected !== store.activeProjectStack;
   const hasNewShellBatch = shellBatchId > store.lastHandledBatchId && shellCommands.length > 0;
+  const hasNewAiBatch = aiBatchId > store.lastHandledAiBatchId;
   const isAlreadyRunning = Boolean(
     store.activeProcess && (store.runtimeState.status === 'running' || store.runtimeState.url)
   );
@@ -638,20 +676,30 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
   );
 
   if ((isAlreadyRunning || isExternalServerRunning) && !forceRestart && !forceInstall && !depsChanged && !stackChanged) {
-    const { changedPaths, deletedPaths, backendCodeChanged } = await reconcileFilesToWebContainer(files);
+    const { changedPaths, deletedPaths, backendCodeChanged, configChanged } = await reconcileFilesToWebContainer(files);
     const { hasCustomNonServerCommands } = buildCommandPlan(files, detected, shellCommands, false);
 
-    if (!backendCodeChanged && !(hasNewShellBatch && hasCustomNonServerCommands)) {
+    if (!backendCodeChanged && !configChanged && !(hasNewShellBatch && hasCustomNonServerCommands)) {
       store.lastHandledBatchId = Math.max(store.lastHandledBatchId, shellBatchId);
+      store.lastHandledAiBatchId = Math.max(store.lastHandledAiBatchId, aiBatchId);
       const hasFileDelta = changedPaths.length > 0 || deletedPaths.length > 0;
       if (hasFileDelta) {
         appendRuntimeLog(`Synced ${changedPaths.length + deletedPaths.length} file change(s) to running container.`);
       }
-      if (
-        (store.activeProjectStack === 'html' && hasFileDelta) ||
-        (hasNewShellBatch && (hasFileDelta || store.runtimeState.url))
-      ) {
+
+      const shouldReloadIframe =
+        Boolean(store.runtimeState.url) &&
+        ((detected === 'html' && (hasFileDelta || store.pendingPreviewReload)) ||
+          hasNewShellBatch ||
+          (hasNewAiBatch && (hasFileDelta || store.pendingPreviewReload)));
+
+      if (shouldReloadIframe) {
+        store.pendingPreviewReload = false;
+        // Brief pause lets Vite/Next compile newly written files on disk before iframe reloads
+        await new Promise((resolve) => setTimeout(resolve, 300));
         bumpWebContainerReload();
+      } else if (!hasFileDelta) {
+        store.pendingPreviewReload = false;
       }
       return;
     }
@@ -659,6 +707,8 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
 
   store.isStarting = true;
   store.pendingBackendRestart = false;
+  store.pendingConfigRestart = false;
+  store.pendingPreviewReload = false;
 
   try {
     await killActiveServerProcess();
@@ -719,6 +769,7 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
       if (isFinalServer) {
         setRuntimeState({ status: 'running' });
         store.lastHandledBatchId = Math.max(store.lastHandledBatchId, shellBatchId);
+        store.lastHandledAiBatchId = Math.max(store.lastHandledAiBatchId, aiBatchId);
         appendRuntimeLog(`$ ${cmd.join(' ')}`);
         const devProc = await wc.spawn(cmd[0], cmd.slice(1), {
           env: { NODE_ENV: 'development' },
@@ -742,6 +793,7 @@ export async function ensureWebContainerRunning(opts: EnsureWebContainerOptions)
     }
 
     store.lastHandledBatchId = Math.max(store.lastHandledBatchId, shellBatchId);
+    store.lastHandledAiBatchId = Math.max(store.lastHandledAiBatchId, aiBatchId);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     setRuntimeState({ status: 'error', error: msg });

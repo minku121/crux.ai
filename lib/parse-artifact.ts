@@ -222,7 +222,7 @@ export function parseBoltArtifactResponse(rawInput: string): ParsedArtifactResul
     const body = match[2];
 
     const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
-    const filePathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+    const filePathMatch = attrs.match(/\b(?:filePath|path)=["']([^"']+)["']/i);
     const encodingMatch = attrs.match(/\bencoding=["']([^"']+)["']/i);
     const actionType = typeMatch?.[1]?.toLowerCase();
     const encoding = encodingMatch?.[1]?.toLowerCase();
@@ -349,7 +349,7 @@ export function extractPartialArtifactCheckpoint(rawInput: string): PartialArtif
       const attrs = unclosedMatch[1] || '';
       const body = unclosedMatch[2] || '';
       const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
-      const filePathMatch = attrs.match(/\bfilePath=["']([^"']+)["']/i);
+      const filePathMatch = attrs.match(/\b(?:filePath|path)=["']([^"']+)["']/i);
       incompleteAction = {
         type: (typeMatch?.[1] || 'file').toLowerCase(),
         filePath: filePathMatch?.[1] ? normalizeFilePath(filePathMatch[1]) : undefined,

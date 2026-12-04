@@ -35,6 +35,7 @@ interface WebContainerPreviewProps {
   isActive?: boolean;
   shellCommands?: string[];
   shellBatchId?: number;
+  aiBatchId?: number;
   headerLeft?: ReactNode;
   onFileChange?: (path: string, content: string) => void;
   onStatusChange?: (status: PreviewStatus) => void;
@@ -50,6 +51,7 @@ export function WebContainerPreview({
   isActive = false,
   shellCommands = [],
   shellBatchId = 0,
+  aiBatchId = 0,
   headerLeft,
   onFileChange,
   onStatusChange,
@@ -83,9 +85,10 @@ export function WebContainerPreview({
       files,
       shellCommands,
       shellBatchId,
+      aiBatchId,
       onFileChange,
     });
-  }, [isActive, files, webContainer, webContainerLoading, shellCommands, shellBatchId, onFileChange]);
+  }, [isActive, files, webContainer, webContainerLoading, shellCommands, shellBatchId, aiBatchId, onFileChange]);
 
   const effectiveError = runtime.error || webContainerError?.message || null;
   const effectiveStatus = webContainerError ? 'error' : runtime.status;

@@ -88,6 +88,119 @@ interface PreviewProps {
   headerLeft?: ReactNode;
 }
 
+function buildLocalModuleImportMap(files: ProjectFiles, scopePrefix = ''): string {
+  const imports: Record<string, string> = {};
+  for (const [path, file] of Object.entries(files)) {
+    if (!path.endsWith('.js') && !path.endsWith('.mjs')) continue;
+    if (path.endsWith('.config.js') || path.endsWith('.config.mjs')) continue;
+    if (scopePrefix && !path.startsWith(scopePrefix)) continue;
+
+    const rel = scopePrefix ? path.slice(scopePrefix.length) : path;
+    const dataUri = `data:text/javascript;charset=utf-8,${encodeURIComponent(file.content)}`;
+    imports[rel] = dataUri;
+    imports['./' + rel] = dataUri;
+    imports['/' + rel] = dataUri;
+  }
+  if (Object.keys(imports).length === 0) return '';
+  const serialized = JSON.stringify({ imports }).replace(/<\/script>/gi, '<\\/script>');
+  return `<script type="importmap">${serialized}</script>`;
+}
+
+function inlineStaticAssetsIntoHtml(
+  initialHtml: string,
+  files: ProjectFiles,
+  assetLookup: Record<string, string>,
+  scopePrefix = ''
+): string {
+  let html = initialHtml;
+  const resolveScopedFile = (rawRef: string): string | null => {
+    const clean = rawRef.replace(/^\.?\//, '');
+    if (scopePrefix) {
+      if (files[scopePrefix + clean]) return scopePrefix + clean;
+      if (files[clean]) return clean;
+      return null;
+    }
+    return files[clean] ? clean : null;
+  };
+
+  const inlinedCssPaths = new Set<string>();
+  html = html.replace(/<link\b([^>]*)>/gi, (full, attrs) => {
+    if (!/\brel=["']stylesheet["']/i.test(attrs)) return full;
+    const hrefMatch = attrs.match(/\bhref=["']([^"']+)["']/i);
+    const href = hrefMatch?.[1];
+    if (!href || /^(?:https?:|data:|blob:)/i.test(href)) return full;
+    const matchedPath = resolveScopedFile(href);
+    if (matchedPath) {
+      inlinedCssPaths.add(matchedPath);
+      return `<style>\n${rewriteCssAssetUrls(files[matchedPath].content, assetLookup)}\n</style>`;
+    }
+    return full;
+  });
+
+  const remainingCss = Object.entries(files)
+    .filter(([path]) => (!scopePrefix || path.startsWith(scopePrefix)) && path.endsWith('.css') && !inlinedCssPaths.has(path))
+    .map(([, f]) => rewriteCssAssetUrls(f.content, assetLookup))
+    .join('\n');
+
+  if (remainingCss) {
+    if (html.includes('</head>')) {
+      html = html.replace('</head>', `<style>\n${remainingCss}\n</style></head>`);
+    } else {
+      html = `<style>\n${remainingCss}\n</style>` + html;
+    }
+  }
+
+  const importMapTag = buildLocalModuleImportMap(files, scopePrefix);
+  if (importMapTag) {
+    if (html.includes('<head>')) {
+      html = html.replace('<head>', `<head>\n${importMapTag}`);
+    } else if (html.includes('</head>')) {
+      html = html.replace('</head>', `${importMapTag}</head>`);
+    } else {
+      html = `${importMapTag}\n${html}`;
+    }
+  }
+
+  const inlinedJsPaths = new Set<string>();
+  html = html.replace(/<script\b([^>]*)>\s*<\/script>/gi, (full, attrs) => {
+    const srcMatch = attrs.match(/\bsrc=["']([^"']+)["']/i);
+    const src = srcMatch?.[1];
+    if (!src || /^(?:https?:|data:|blob:)/i.test(src)) return full;
+    const matchedPath = resolveScopedFile(src);
+    if (matchedPath) {
+      inlinedJsPaths.add(matchedPath);
+      const isModule = /\btype=["']module["']/i.test(attrs) || /\b(?:import|export)\s+/.test(files[matchedPath].content);
+      return `<script${isModule ? ' type="module"' : ''}>\n${files[matchedPath].content}\n</script>`;
+    }
+    return full;
+  });
+
+  const remainingJsTags = Object.entries(files)
+    .filter(
+      ([path]) =>
+        (!scopePrefix || path.startsWith(scopePrefix)) &&
+        (path.endsWith('.js') || path.endsWith('.mjs')) &&
+        !inlinedJsPaths.has(path) &&
+        !path.endsWith('.config.js') &&
+        !path.endsWith('.config.mjs')
+    )
+    .map(([, f]) => {
+      const isModule = /\b(?:import|export)\s+/.test(f.content);
+      return `<script${isModule ? ' type="module"' : ''}>\n${f.content}\n</script>`;
+    })
+    .join('\n');
+
+  if (remainingJsTags) {
+    if (html.includes('</body>')) {
+      html = html.replace('</body>', `${remainingJsTags}</body>`);
+    } else {
+      html += remainingJsTags;
+    }
+  }
+
+  return rewriteHtmlAssetRefs(html, assetLookup);
+}
+
 function buildStaticHtmlPreview(files: ProjectFiles): string | null {
   const stack = detectProjectStack(files);
   const htmlEntry = files['index.html'] || files['public/index.html'];
@@ -95,15 +208,7 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
 
   if (stack === 'node') {
     if (files['public/index.html']) {
-      let html = files['public/index.html'].content;
-      const cssContent = Object.entries(files)
-        .filter(([p]) => p.startsWith('public/') && p.endsWith('.css'))
-        .map(([, f]) => rewriteCssAssetUrls(f.content, assetLookup))
-        .join('\n');
-      if (cssContent && html.includes('</head>')) {
-        html = html.replace('</head>', `<style>${cssContent}</style></head>`);
-      }
-      return rewriteHtmlAssetRefs(html, assetLookup);
+      return inlineStaticAssetsIntoHtml(files['public/index.html'].content, files, assetLookup, 'public/');
     }
 
     return `<!DOCTYPE html>
@@ -113,7 +218,7 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
     <div style="text-align:center;max-width:420px;padding:24px;border:1px solid #27272a;border-radius:12px;background:#18181b;">
       <h2 style="margin:0 0 8px;font-size:18px;">Node.js Project</h2>
       <p style="margin:0;font-size:13px;color:#a1a1aa;line-height:1.5;">
-        Backend Node.js / Express code executes inside <strong>WebContainer</strong>. Switch to the <strong>WebContainer</strong> tab above or use the Terminal below to run your server.
+        Backend Node.js / Express code executes inside <strong>WebContainer</strong>. Switch to the <strong>Container</strong> tab above or use the Terminal below to run your server.
       </p>
     </div>
   </body>
@@ -121,67 +226,7 @@ function buildStaticHtmlPreview(files: ProjectFiles): string | null {
   }
 
   if (stack === 'html' && htmlEntry) {
-    let html = htmlEntry.content;
-
-    const inlinedCssPaths = new Set<string>();
-    html = html.replace(/<link[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (full, href) => {
-      const cleanPath = href.replace(/^\.?\//, '');
-      if (files[cleanPath]) {
-        inlinedCssPaths.add(cleanPath);
-        return `<style>\n${rewriteCssAssetUrls(files[cleanPath].content, assetLookup)}\n</style>`;
-      }
-      return full;
-    });
-
-    const remainingCss = Object.entries(files)
-      .filter(([path]) => path.endsWith('.css') && !inlinedCssPaths.has(path))
-      .map(([, f]) => rewriteCssAssetUrls(f.content, assetLookup))
-      .join('\n');
-
-    if (remainingCss) {
-      if (html.includes('</head>')) {
-        html = html.replace('</head>', `<style>\n${remainingCss}\n</style></head>`);
-      } else {
-        html = `<style>\n${remainingCss}\n</style>` + html;
-      }
-    }
-
-    const inlinedJsPaths = new Set<string>();
-    html = html.replace(/<script\b([^>]*)src=["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (full, before, src, after) => {
-      if (/^https?:\/\//i.test(src)) return full;
-      const cleanPath = src.replace(/^\.?\//, '');
-      if (files[cleanPath]) {
-        inlinedJsPaths.add(cleanPath);
-        const attrs = `${before} ${after}`;
-        const isModule = /\btype=["']module["']/i.test(attrs);
-        return `<script${isModule ? ' type="module"' : ''}>\n${files[cleanPath].content}\n</script>`;
-      }
-      return full;
-    });
-
-    const remainingJsTags = Object.entries(files)
-      .filter(
-        ([path]) =>
-          (path.endsWith('.js') || path.endsWith('.mjs')) &&
-          !inlinedJsPaths.has(path) &&
-          !path.endsWith('.config.js') &&
-          !path.endsWith('.config.mjs')
-      )
-      .map(([, f]) => {
-        const isModule = /\b(?:import|export)\s+/.test(f.content);
-        return `<script${isModule ? ' type="module"' : ''}>\n${f.content}\n</script>`;
-      })
-      .join('\n');
-
-    if (remainingJsTags) {
-      if (html.includes('</body>')) {
-        html = html.replace('</body>', `${remainingJsTags}</body>`);
-      } else {
-        html += remainingJsTags;
-      }
-    }
-
-    return rewriteHtmlAssetRefs(html, assetLookup);
+    return inlineStaticAssetsIntoHtml(htmlEntry.content, files, assetLookup);
   }
 
   return null;
@@ -337,6 +382,22 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   const htmlShell = files['index.html']?.content || '';
   const titleMatch = htmlShell.match(/<title>([\s\S]*?)<\/title>/i);
   const title = titleMatch?.[1] || 'Crux.ai Live Preview';
+  const htmlClassMatch = htmlShell.match(/<html\b[^>]*\bclass=["']([^"']+)["']/i);
+  const htmlClassAttr = htmlClassMatch ? ` class="${escapeHtml(htmlClassMatch[1])}"` : '';
+  const bodyClassMatch = htmlShell.match(/<body\b[^>]*\bclass=["']([^"']+)["']/i);
+  const bodyClassAttr = bodyClassMatch ? ` class="${escapeHtml(bodyClassMatch[1])}"` : '';
+  const externalHeadLinks = Array.from(
+    htmlShell.matchAll(/<link\b[^>]*\bhref=["']https?:\/\/[^"']+["'][^>]*\/?>/gi)
+  )
+    .map((m) => m[0])
+    .join('\n    ');
+  const tailwindInlineConfig = Array.from(
+    htmlShell.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)
+  )
+    .filter((m) => /tailwind\.config\s*=/.test(m[1]))
+    .map((m) => `<script>${m[1]}</script>`)
+    .join('\n    ');
+  const hasTailwindApply = /@apply\s+/.test(cssContent);
 
   const serializedModules = JSON.stringify(compiledModules).replace(/<\/script>/gi, '<\\/script>');
   const serializedJson = JSON.stringify(jsonModules).replace(/<\/script>/gi, '<\\/script>');
@@ -353,14 +414,18 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
   );
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en"${htmlClassAttr}>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${escapeHtml(title)}</title>
+    ${externalHeadLinks}
     <script src="https://unpkg.com/tailwindcss-cdn@3.4.10/tailwindcss.js" crossorigin="anonymous"></script>
-    <style>
+    ${tailwindInlineConfig}
+    <style${hasTailwindApply ? ' type="text/tailwindcss"' : ''}>
       ${cssContent}
+    </style>
+    <style>
       body { margin: 0; }
       #__preview_error__ {
         display: none;
@@ -385,7 +450,7 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       }
     </style>
   </head>
-  <body>
+  <body${bodyClassAttr}>
     <div id="root"></div>
     <div id="__preview_error__">
       <h3 style="margin:0 0 12px;color:#f87171;font-size:16px;">Preview Runtime Error</h3>
@@ -510,8 +575,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
           extraPkgs.map(async (pkg) => {
             try {
               const mod = await importWithFallback(
-                'https://cdn.jsdelivr.net/npm/' + pkg + '/+esm',
-                'https://esm.sh/' + pkg + '?deps=react@18.3.1,react-dom@18.3.1'
+                'https://esm.sh/' + pkg + '?deps=react@18.3.1,react-dom@18.3.1',
+                'https://cdn.jsdelivr.net/npm/' + pkg + '/+esm'
               );
               externalCache[pkg] = Object.assign({}, mod, { default: mod.default || mod, __esModule: true });
             } catch (err) {
@@ -641,7 +706,13 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
           const appExports = loadModule(app);
           const AppComponent = appExports.default || appExports.App || Object.values(appExports)[0];
           if (rootEl && AppComponent) {
-            ReactDOMClient.createRoot(rootEl).render(React.createElement(AppComponent));
+            if (AppComponent.constructor && AppComponent.constructor.name === 'AsyncFunction') {
+              Promise.resolve(AppComponent({})).then((el) => {
+                ReactDOMClient.createRoot(rootEl).render(el);
+              }).catch(showError);
+            } else {
+              ReactDOMClient.createRoot(rootEl).render(React.createElement(AppComponent));
+            }
           }
         } else if (!renderedByEntry && entry && modules[entry]) {
           loadModule(entry);

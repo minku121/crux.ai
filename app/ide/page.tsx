@@ -69,6 +69,7 @@ export default function IDEPage() {
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [shellCommands, setShellCommands] = useState<string[]>([]);
   const [shellBatchId, setShellBatchId] = useState(0);
+  const [aiBatchId, setAiBatchId] = useState(0);
   const workspaceStackRef = useRef<ConcreteStack | null>(null);
   const filesRef = useRef<ProjectFiles>({});
   workspaceStackRef.current = workspaceStack;
@@ -139,6 +140,7 @@ export default function IDEPage() {
 
       setFiles(nextFiles);
       setWorkspaceStack(nextStack);
+      setAiBatchId((prev) => prev + 1);
 
       const primary = pickPrimaryFile(nextFiles);
       if (primary) {
@@ -155,6 +157,7 @@ export default function IDEPage() {
     setActiveFile(null);
     setWorkspaceStack(null);
     setShellCommands([]);
+    setAiBatchId(0);
     resetWebContainerSession();
   };
 
@@ -371,6 +374,7 @@ export default function IDEPage() {
             activeStack={workspaceStack}
             shellCommands={shellCommands}
             shellBatchId={shellBatchId}
+            aiBatchId={aiBatchId}
             webContainer={webcontainer}
             webContainerLoading={webContainerLoading}
             webContainerError={webContainerError}
