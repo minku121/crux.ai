@@ -313,9 +313,23 @@ const MODEL_OPTIONS = [
   { id: 'crux-fast', label: 'Crux Fast' },
   { id: 'crux-simple', label: 'Crux Simple' },
   { id: 'crux-advance', label: 'Crux Advance' },
+  { id: 'crux-ember', label: 'Muse Ember 1.1' },
+  { id: 'crux-nemotron-ultra', label: 'Nemotron 3 Ultra' },
+  { id: 'crux-nemotron-super-vl', label: 'Nemotron 3.5 Super VL' },
+  { id: 'crux-nemotron-lightning', label: 'Nemotron 3.5 Lightning' },
+  { id: 'crux-nemotron-nano-omni', label: 'Nemotron 3 Nano Omni' },
 ];
 
+const OPENROUTER_MODEL_IDS = new Set([
+  'crux-ember',
+  'crux-nemotron-ultra',
+  'crux-nemotron-super-vl',
+  'crux-nemotron-lightning',
+  'crux-nemotron-nano-omni',
+]);
+
 const API_KEY_STORAGE = 'crux_gemini_api_key';
+const OPENROUTER_KEY_STORAGE = 'crux_openrouter_api_key';
 const IMGBB_KEY_STORAGE = 'crux_imgbb_api_key';
 const MODEL_STORAGE = 'crux_model_tier';
 
@@ -390,6 +404,7 @@ export function AIChat({
   const [recoveryNotice, setRecoveryNotice] = useState<RecoveryNotice | null>(null);
   const [appliedMessageIds, setAppliedMessageIds] = useState<Set<string>>(new Set());
   const [apiKey, setApiKey] = useState('');
+  const [openrouterKey, setOpenrouterKey] = useState('');
   const [imgbbKey, setImgbbKey] = useState('');
   const [model, setModel] = useState('crux-simple');
   const [showSettings, setShowSettings] = useState(false);
@@ -410,9 +425,11 @@ export function AIChat({
   useEffect(() => {
     try {
       const savedKey = localStorage.getItem(API_KEY_STORAGE) || '';
+      const savedOpenrouter = localStorage.getItem(OPENROUTER_KEY_STORAGE) || '';
       const savedImgbb = localStorage.getItem(IMGBB_KEY_STORAGE) || '';
       const savedModel = localStorage.getItem(MODEL_STORAGE) || 'crux-simple';
       if (savedKey) setApiKey(savedKey);
+      if (savedOpenrouter) setOpenrouterKey(savedOpenrouter);
       if (savedImgbb) setImgbbKey(savedImgbb);
       const validIds = new Set(MODEL_OPTIONS.map((m) => m.id));
       setModel(validIds.has(savedModel) ? savedModel : 'crux-simple');
@@ -448,6 +465,20 @@ export function AIChat({
         localStorage.setItem(API_KEY_STORAGE, val.trim());
       } else {
         localStorage.removeItem(API_KEY_STORAGE);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const saveOpenrouterKey = (val: string) => {
+    setOpenrouterKey(val);
+    setNeedsKeyHint(false);
+    try {
+      if (val.trim()) {
+        localStorage.setItem(OPENROUTER_KEY_STORAGE, val.trim());
+      } else {
+        localStorage.removeItem(OPENROUTER_KEY_STORAGE);
       }
     } catch {
       // Ignore storage errors
@@ -633,6 +664,7 @@ export function AIChat({
               partialResponse: accumulatedPartialRaw || undefined,
               resumeAttempt: clientAttempt,
               apiKey: apiKey.trim() || undefined,
+              openrouterApiKey: openrouterKey.trim() || undefined,
               imgbbApiKey: imgbbKey.trim() || undefined,
               model,
               stream: true,
@@ -1034,18 +1066,36 @@ export function AIChat({
           <div className="space-y-1">
             <label className="font-medium flex items-center gap-1.5 text-foreground">
               <KeyRound className="h-3.5 w-3.5 text-primary" />
-              API Key {apiKey ? '(Saved locally)' : '(Optional if set in .env)'}
+              Gemini API Key {apiKey ? '(Saved locally)' : '(Optional if set in .env)'}
             </label>
             <Input
               type="password"
               value={apiKey}
               onChange={(e) => saveApiKey(e.target.value)}
-              placeholder="Enter API key..."
+              placeholder="Enter Gemini API key..."
               className="h-8 text-xs"
             />
-            {needsKeyHint && (
+            {needsKeyHint && !OPENROUTER_MODEL_IDS.has(model) && (
               <p className="text-[11px] text-amber-500">
-                Enter your API key above or configure it in .env to continue.
+                Enter your Gemini API key above or configure GEMINI_API_KEY in .env to continue.
+              </p>
+            )}
+          </div>
+          <div className="space-y-1">
+            <label className="font-medium flex items-center gap-1.5 text-foreground">
+              <KeyRound className="h-3.5 w-3.5 text-primary" />
+              OpenRouter API Key {openrouterKey ? '(Saved locally)' : '(Optional if set in .env)'}
+            </label>
+            <Input
+              type="password"
+              value={openrouterKey}
+              onChange={(e) => saveOpenrouterKey(e.target.value)}
+              placeholder="Enter OpenRouter key (sk-or-...)..."
+              className="h-8 text-xs"
+            />
+            {needsKeyHint && OPENROUTER_MODEL_IDS.has(model) && (
+              <p className="text-[11px] text-amber-500">
+                Enter your OpenRouter API key above or configure OPENROUTER_API_KEY in .env to continue.
               </p>
             )}
           </div>

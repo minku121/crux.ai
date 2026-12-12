@@ -237,8 +237,8 @@ declare global {
           // Performance
           renderValidationDecorations: "on",
           renderControlCharacters: false,
-         
-        
+
+
           find: {
             addExtraSpaceOnTop: false,
             autoFindInSelection: "never",
@@ -251,7 +251,7 @@ declare global {
             sticky: true,
           },
           // Lightbulb (code actions)
-        
+
           // Code lens
           codeLens: true,
           // Bracket pair colorization

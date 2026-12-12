@@ -39,6 +39,7 @@ interface RequestBody {
   resumeAttempt?: number;
   stack?: TechStack;
   apiKey?: string;
+  openrouterApiKey?: string;
   imgbbApiKey?: string;
   model?: string;
   stream?: boolean;
@@ -52,19 +53,19 @@ type StreamEvent =
   | { type: 'retry'; attempt: number; maxAttempts: number; code: string; message: string }
   | { type: 'uploaded_images'; images: Array<{ name: string; url: string }> }
   | {
-      type: 'done';
-      text: string;
-      model: string;
-      requestedStack: TechStack;
-      generatedImageLinks?: HostedImageLink[];
-    }
+    type: 'done';
+    text: string;
+    model: string;
+    requestedStack: TechStack;
+    generatedImageLinks?: HostedImageLink[];
+  }
   | {
-      type: 'error';
-      error: string;
-      code?: string;
-      retryable?: boolean;
-      partialText?: string;
-    };
+    type: 'error';
+    error: string;
+    code?: string;
+    retryable?: boolean;
+    partialText?: string;
+  };
 
 class StreamStallError extends Error {
   constructor(message = 'stream_stalled: AI stream paused with no response data') {
@@ -135,6 +136,9 @@ function classifyError(error: unknown): { message: string; code: string; status:
 
   if (
     raw.includes('429') ||
+    raw.includes('402') ||
+    raw.includes('insufficient credits') ||
+    raw.includes('spend limit') ||
     raw.includes('resource_exhausted') ||
     raw.includes('quota') ||
     raw.includes('rate limit') ||
@@ -239,16 +243,15 @@ function buildResumeInstruction(
       ? checkpoint.completedFilePaths.map((p) => `- ${p}`).join('\n')
       : '(none completed yet)';
 
-    const interruptedSection = checkpoint.incompleteAction
-    ? `\nInterrupted action in progress:\n- type: ${checkpoint.incompleteAction.type}${
-        checkpoint.incompleteAction.filePath ? `\n- filePath: ${checkpoint.incompleteAction.filePath}` : ''
-      }\nTail of partial content already drafted before interruption:\n\`\`\`\n${checkpoint.incompleteAction.snippet}\n\`\`\`\nPlease write the complete, valid version of that interrupted file (if needed) along with all remaining files.`
+  const interruptedSection = checkpoint.incompleteAction
+    ? `\nInterrupted action in progress:\n- type: ${checkpoint.incompleteAction.type}${checkpoint.incompleteAction.filePath ? `\n- filePath: ${checkpoint.incompleteAction.filePath}` : ''
+    }\nTail of partial content already drafted before interruption:\n\`\`\`\n${checkpoint.incompleteAction.snippet}\n\`\`\`\nPlease write the complete, valid version of that interrupted file (if needed) along with all remaining files.`
     : '\nNo incomplete file tail remained; continue with the remaining files and setup steps.';
 
   const hostedList =
     hostedUserImages.length > 0
       ? '\nHosted ImgBB URLs for the attached image(s):\n' +
-        hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n')
+      hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n')
       : '';
 
   return `${filesContextStr}Requested stack mode: ${stack}${hostedList}
@@ -265,33 +268,136 @@ ${interruptedSection}
 INSTRUCTIONS FOR THIS CONTINUATION PASS:
 1. Do NOT regenerate already-completed files unless a fix/update is strictly required (for example wiring imports to new components).
 2. Divide any large remaining UI or logic into clean, focused files so generation finishes reliably without timing out.
-3. Wrap ONLY the remaining/updated <cruxAction> blocks inside a single <cruxArtifact id="project-update" title="${
-    checkpoint.title || 'Project Continuation'
-  }" stack="${checkpoint.stack || stack}">...</cruxArtifact>.
+3. Wrap ONLY the remaining/updated <cruxAction> blocks inside a single <cruxArtifact id="project-update" title="${checkpoint.title || 'Project Continuation'
+    }" stack="${checkpoint.stack || stack}">...</cruxArtifact>.
 4. Close every <cruxAction> and close </cruxArtifact>, followed by a short summary.`;
 }
 
-const CRUX_MODEL_TIERS: Record<string, { label: string; models: string[] }> = {
+type ModelProvider = 'gemini' | 'openrouter';
+
+const CRUX_MODEL_TIERS: Record<
+  string,
+  { label: string; provider: ModelProvider; models: string[] }
+> = {
   'crux-fast': {
     label: 'Crux Fast',
+    provider: 'gemini',
     models: ['gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.5-flash'],
   },
   'crux-simple': {
     label: 'Crux Simple',
+    provider: 'gemini',
     models: ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'],
   },
   'crux-advance': {
     label: 'Crux Advance',
+    provider: 'gemini',
     models: ['gemini-pro-latest', 'gemini-3.6-flash', 'gemini-3.5-flash'],
+  },
+  'crux-ember': {
+    label: 'Muse Ember 1.1',
+    provider: 'openrouter',
+    models: ['meta/muse-ember-1.1:free', 'meta/muse-ember-1.1'],
+  },
+  'crux-nemotron-ultra': {
+    label: 'Nemotron 3 Ultra',
+    provider: 'openrouter',
+    models: ['nvidia/nemotron-3-ultra-550b-a55b:free'],
+  },
+  'crux-nemotron-super-vl': {
+    label: 'Nemotron 3.5 Super VL',
+    provider: 'openrouter',
+    models: ['nvidia/nemotron-3.5-super-vl:free'],
+  },
+  'crux-nemotron-lightning': {
+    label: 'Nemotron 3.5 Lightning',
+    provider: 'openrouter',
+    models: ['nvidia/nemotron-3.5-lightning:free'],
+  },
+  'crux-nemotron-nano-omni': {
+    label: 'Nemotron 3 Nano Omni',
+    provider: 'openrouter',
+    models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'],
   },
 };
 
-function resolveModelTier(requested?: string): { tierId: string; label: string; models: string[] } {
+const MODEL_ALIAS_TO_TIER: Record<string, string> = {
+  'meta/muse-ember-1.1:free': 'crux-ember',
+  'meta/muse-ember-1.1': 'crux-ember',
+  'muse-ember': 'crux-ember',
+  'nvidia/nemotron-3-ultra-550b-a55b:free': 'crux-nemotron-ultra',
+  'nvidia/nemotron-3.5-super-vl:free': 'crux-nemotron-super-vl',
+  'nvidia/nemotron-3.5-lightning:free': 'crux-nemotron-lightning',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'crux-nemotron-nano-omni',
+};
+
+function resolveModelTier(requested?: string): {
+  tierId: string;
+  label: string;
+  provider: ModelProvider;
+  models: string[];
+} {
   const key = requested?.trim().toLowerCase() || '';
   if (key && CRUX_MODEL_TIERS[key]) {
     return { tierId: key, ...CRUX_MODEL_TIERS[key] };
   }
+  const aliased = key ? MODEL_ALIAS_TO_TIER[key] : undefined;
+  if (aliased && CRUX_MODEL_TIERS[aliased]) {
+    return { tierId: aliased, ...CRUX_MODEL_TIERS[aliased] };
+  }
   return { tierId: 'crux-simple', ...CRUX_MODEL_TIERS['crux-simple'] };
+}
+
+type OpenRouterMessageContent =
+  | string
+  | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
+
+interface OpenRouterMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: OpenRouterMessageContent;
+}
+
+const OPENROUTER_CHAT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
+
+function buildOpenRouterHeaders(apiKey: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+    'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL?.trim() || 'http://localhost:3000',
+    'X-Title': 'Crux.ai',
+  };
+}
+
+async function callOpenRouterCompletion(opts: {
+  apiKey: string;
+  model: string;
+  messages: OpenRouterMessage[];
+  stream: boolean;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  const { apiKey, model, messages, stream, signal } = opts;
+  const res = await fetch(OPENROUTER_CHAT_ENDPOINT, {
+    method: 'POST',
+    headers: buildOpenRouterHeaders(apiKey),
+    signal,
+    body: JSON.stringify({
+      model,
+      messages,
+      reasoning: { effort: 'medium' },
+      stream,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => null);
+    const errMsg =
+      errBody?.error?.message ||
+      errBody?.message ||
+      `OpenRouter request failed with status ${res.status}`;
+    throw new Error(`OpenRouter ${res.status}: ${errMsg}`);
+  }
+
+  return res;
 }
 
 const IMAGE_GENERATION_MODELS = [
@@ -374,6 +480,12 @@ async function generateImageWithGemini(
   apiKey: string,
   imagePrompt: string
 ): Promise<{ dataUrl: string; modelUsed?: string; isFallback: boolean }> {
+  if (!apiKey) {
+    return {
+      dataUrl: createFallbackGradientPng(imagePrompt),
+      isFallback: true,
+    };
+  }
   for (const imgModel of IMAGE_GENERATION_MODELS) {
     try {
       const res = await fetch(
@@ -608,9 +720,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Prompt or image is required.' }, { status: 400 });
     }
 
-    const resolvedApiKey = process.env.GEMINI_API_KEY?.trim() || body.apiKey?.trim() || '';
+    const selectedTier = resolveModelTier(body.model);
+    const candidateModels = selectedTier.models;
+    const isOpenRouter = selectedTier.provider === 'openrouter';
+
+    const resolvedGeminiKey = process.env.GEMINI_API_KEY?.trim() || body.apiKey?.trim() || '';
+    const resolvedOpenRouterKey =
+      process.env.OPENROUTER_API_KEY?.trim() || body.openrouterApiKey?.trim() || '';
     const resolvedImgbbKey = process.env.IMGBB_API_KEY?.trim() || body.imgbbApiKey?.trim() || '';
-    if (!resolvedApiKey) {
+
+    const activeProviderKey = isOpenRouter ? resolvedOpenRouterKey : resolvedGeminiKey;
+    if (!activeProviderKey) {
       return NextResponse.json(
         {
           error: 'Access key is not configured. Add your key in Settings to continue.',
@@ -620,7 +740,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const genAI = new GoogleGenerativeAI(resolvedApiKey);
+    const genAI = !isOpenRouter ? new GoogleGenerativeAI(resolvedGeminiKey) : null;
     const systemInstruction = buildSystemInstruction(stack);
     const formattedHistory = normalizeHistory(body.history);
     const initialCheckpoint = body.partialResponse?.trim()
@@ -636,29 +756,20 @@ export async function POST(req: NextRequest) {
       prompt ||
       'Implement or replicate the UI, layout, typography, color palette, and interactive behavior shown in the attached reference image(s).';
 
-    const buildUserParts = (
+    const buildPromptText = (
       hostedUserImages: Array<{ name: string; url: string }>,
       filesForPrompt: WorkspaceFileMap = baseFiles,
       checkpoint?: PartialArtifactCheckpoint | null
-    ): Array<string | Part> => {
+    ): string => {
       const dynamicFilesContext = buildFilesContext(filesForPrompt);
       if (checkpoint && (checkpoint.completedFilePaths.length > 0 || checkpoint.incompleteAction || checkpoint.hasArtifactTag)) {
-        const resumeText = buildResumeInstruction(
+        return buildResumeInstruction(
           effectivePrompt,
           checkpoint,
           stack,
           dynamicFilesContext,
           hostedUserImages
         );
-        return [
-          resumeText,
-          ...validImages.map((img) => ({
-            inlineData: {
-              mimeType: img.mimeType,
-              data: img.data,
-            },
-          })),
-        ];
       }
 
       let imageInstruction = '';
@@ -666,12 +777,20 @@ export async function POST(req: NextRequest) {
         const hostedList =
           hostedUserImages.length > 0
             ? '\nHosted ImgBB URLs for the attached image(s):\n' +
-              hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n') +
-              '\nIf the user asks to use, embed, display, or reference their attached image in the website/app (e.g. hero image, avatar, logo, product card, CSS background), use these exact ImgBB URL(s) directly in <img src="..."> or CSS url(...).'
+            hostedUserImages.map((img, idx) => `- Image ${idx + 1} (${img.name}): ${img.url}`).join('\n') +
+            '\nIf the user asks to use, embed, display, or reference their attached image in the website/app (e.g. hero image, avatar, logo, product card, CSS background), use these exact ImgBB URL(s) directly in <img src="..."> or CSS url(...).'
             : '';
         imageInstruction = `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully.${hostedList}`;
       }
-      const text = `${dynamicFilesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+      return `${dynamicFilesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+    };
+
+    const buildUserParts = (
+      hostedUserImages: Array<{ name: string; url: string }>,
+      filesForPrompt: WorkspaceFileMap = baseFiles,
+      checkpoint?: PartialArtifactCheckpoint | null
+    ): Array<string | Part> => {
+      const text = buildPromptText(hostedUserImages, filesForPrompt, checkpoint);
       return [
         text,
         ...validImages.map((img) => ({
@@ -683,8 +802,37 @@ export async function POST(req: NextRequest) {
       ];
     };
 
-    const selectedTier = resolveModelTier(body.model);
-    const candidateModels = selectedTier.models;
+    const buildOpenRouterMessages = (
+      promptText: string,
+      includeInlineImages: boolean
+    ): OpenRouterMessage[] => {
+      const msgs: OpenRouterMessage[] = [{ role: 'system', content: systemInstruction }];
+      for (const h of formattedHistory) {
+        const hText = h.parts.map((p) => p.text).join('\n').trim();
+        if (!hText) continue;
+        msgs.push({
+          role: h.role === 'model' ? 'assistant' : 'user',
+          content: hText,
+        });
+      }
+      if (includeInlineImages && validImages.length > 0) {
+        msgs.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: promptText },
+            ...validImages.map((img) => ({
+              type: 'image_url' as const,
+              image_url: {
+                url: img.data.startsWith('data:') ? img.data : `data:${img.mimeType};base64,${img.data}`,
+              },
+            })),
+          ],
+        });
+      } else {
+        msgs.push({ role: 'user', content: promptText });
+      }
+      return msgs;
+    };
 
     if (body.stream) {
       const encoder = new TextEncoder();
@@ -723,8 +871,7 @@ export async function POST(req: NextRequest) {
             if (initialCheckpoint && initialCheckpoint.completedFilePaths.length > 0) {
               emitDecision(
                 'Resuming from checkpoint',
-                `${initialCheckpoint.completedFilePaths.length} saved file${
-                  initialCheckpoint.completedFilePaths.length === 1 ? '' : 's'
+                `${initialCheckpoint.completedFilePaths.length} saved file${initialCheckpoint.completedFilePaths.length === 1 ? '' : 's'
                 }`
               );
             }
@@ -825,7 +972,248 @@ export async function POST(req: NextRequest) {
               };
 
               try {
-                const model = genAI.getGenerativeModel({
+                if (isOpenRouter) {
+                  const promptText = buildPromptText(uploadedUserImages, workingFiles, activeCheckpoint);
+                  let baseMessages = buildOpenRouterMessages(promptText, validImages.length > 0);
+                  let passFinishReason: string | null = null;
+
+                  const consumeOpenRouterStream = async (messagesInput: OpenRouterMessage[]): Promise<string | null> => {
+                    const streamAbort = new AbortController();
+                    const onReqAbort = () => streamAbort.abort();
+                    req.signal.addEventListener('abort', onReqAbort, { once: true });
+
+                    let streamTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+                    const heartbeatTimer = setInterval(() => {
+                      emit({ type: 'heartbeat', elapsedMs: Date.now() - streamStartTime });
+                    }, HEARTBEAT_INTERVAL_MS);
+
+                    try {
+                      let upstreamRes: Response;
+                      const requestOpenRouter = (msgs: OpenRouterMessage[]) =>
+                        Promise.race([
+                          callOpenRouterCompletion({
+                            apiKey: resolvedOpenRouterKey,
+                            model: modelName,
+                            messages: msgs,
+                            stream: true,
+                            signal: streamAbort.signal,
+                          }),
+                          new Promise<never>((_, reject) => {
+                            streamTimeoutTimer = setTimeout(() => {
+                              streamAbort.abort();
+                              reject(new StreamStallError('stream_stalled: Timed out waiting for OpenRouter stream'));
+                            }, FIRST_CHUNK_TIMEOUT_MS);
+                          }),
+                        ]);
+
+                      try {
+                        upstreamRes = await requestOpenRouter(messagesInput);
+                      } catch (reqErr) {
+                        // Retry text-only if upstream rejects multimodal image_url payload with 400
+                        const errStr = reqErr instanceof Error ? reqErr.message : String(reqErr);
+                        if (validImages.length > 0 && errStr.includes('OpenRouter 400')) {
+                          if (streamTimeoutTimer) {
+                            clearTimeout(streamTimeoutTimer);
+                            streamTimeoutTimer = null;
+                          }
+                          const textOnlyMsgs = buildOpenRouterMessages(promptText, false);
+                          baseMessages = textOnlyMsgs;
+                          upstreamRes = await requestOpenRouter(textOnlyMsgs);
+                        } else {
+                          throw reqErr;
+                        }
+                      } finally {
+                        if (streamTimeoutTimer) {
+                          clearTimeout(streamTimeoutTimer);
+                          streamTimeoutTimer = null;
+                        }
+                      }
+
+                      if (!upstreamRes.body) {
+                        throw new Error('OpenRouter returned an empty stream body.');
+                      }
+
+                      const reader = upstreamRes.body.getReader();
+                      const decoder = new TextDecoder();
+                      let sseBuffer = '';
+                      let hasReceivedChunk = false;
+                      let emittedReasoningNotice = false;
+                      let finishReason: string | null = null;
+
+                      try {
+                        while (true) {
+                          if (req.signal.aborted) {
+                            throw new Error('client_aborted');
+                          }
+
+                          const waitMs = hasReceivedChunk ? INTER_CHUNK_STALL_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
+                          const readRes = await Promise.race([
+                            reader.read(),
+                            new Promise<never>((_, reject) => {
+                              streamTimeoutTimer = setTimeout(() => {
+                                streamAbort.abort();
+                                reject(new StreamStallError());
+                              }, waitMs);
+                            }),
+                          ]);
+
+                          if (streamTimeoutTimer) {
+                            clearTimeout(streamTimeoutTimer);
+                            streamTimeoutTimer = null;
+                          }
+
+                          if (readRes.done) break;
+
+                          sseBuffer += decoder.decode(readRes.value, { stream: true });
+                          const lines = sseBuffer.split(/\r?\n/);
+                          sseBuffer = lines.pop() ?? '';
+
+                          for (const rawLine of lines) {
+                            const line = rawLine.trim();
+                            if (!line) continue;
+                            if (line.startsWith(':')) {
+                              // Keepalive comment from OpenRouter counts as stream activity
+                              hasReceivedChunk = true;
+                              continue;
+                            }
+                            if (!line.startsWith('data:')) continue;
+                            const payload = line.slice(5).trim();
+                            if (!payload || payload === '[DONE]') continue;
+
+                            let parsedChunk: any;
+                            try {
+                              parsedChunk = JSON.parse(payload);
+                            } catch {
+                              continue;
+                            }
+
+                            if (parsedChunk?.error) {
+                              const code = parsedChunk.error.code || 502;
+                              const msg = parsedChunk.error.message || 'OpenRouter stream error';
+                              throw new Error(`OpenRouter ${code}: ${msg}`);
+                            }
+
+                            const choice = parsedChunk?.choices?.[0];
+                            if (choice?.finish_reason) {
+                              finishReason = String(choice.finish_reason);
+                            }
+
+                            const hasReasoningDelta = Boolean(
+                              choice?.delta?.reasoning ||
+                              (Array.isArray(choice?.delta?.reasoning_details) &&
+                                choice.delta.reasoning_details.length > 0)
+                            );
+                            if (hasReasoningDelta) {
+                              hasReceivedChunk = true;
+                              if (!emittedReasoningNotice) {
+                                emittedReasoningNotice = true;
+                                emitDecision('Reasoning', selectedTier.label);
+                              }
+                            }
+
+                            const deltaText =
+                              typeof choice?.delta?.content === 'string'
+                                ? choice.delta.content
+                                : typeof choice?.message?.content === 'string'
+                                  ? choice.message.content
+                                  : '';
+
+                            if (!deltaText) continue;
+
+                            hasReceivedChunk = true;
+                            passText += deltaText;
+                            scanDecisions();
+
+                            const now = Date.now();
+                            if (now - lastProgressEmit >= 120) {
+                              lastProgressEmit = now;
+                              emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
+                            }
+                          }
+                        }
+
+                        if (sseBuffer.trim().startsWith('data:')) {
+                          const tailPayload = sseBuffer.trim().slice(5).trim();
+                          if (tailPayload && tailPayload !== '[DONE]') {
+                            try {
+                              const parsedTail = JSON.parse(tailPayload);
+                              const tailChoice = parsedTail?.choices?.[0];
+                              if (tailChoice?.finish_reason) {
+                                finishReason = String(tailChoice.finish_reason);
+                              }
+                              const tailText = tailChoice?.delta?.content || tailChoice?.message?.content || '';
+                              if (tailText) {
+                                passText += tailText;
+                                scanDecisions();
+                              }
+                            } catch {
+                              // ignore malformed partial SSE tail
+                            }
+                          }
+                        }
+
+                        emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
+                        return finishReason;
+                      } finally {
+                        try {
+                          await reader.cancel();
+                        } catch {
+                          // ignore cancel error
+                        }
+                      }
+                    } finally {
+                      req.signal.removeEventListener('abort', onReqAbort);
+                      if (streamTimeoutTimer) clearTimeout(streamTimeoutTimer);
+                      clearInterval(heartbeatTimer);
+                    }
+                  };
+
+                  passFinishReason = await consumeOpenRouterStream(baseMessages);
+
+                  let continues = 0;
+                  const maxContinues = 3;
+                  while (
+                    continues < maxContinues &&
+                    (passFinishReason === 'length' ||
+                      (/<(?:crux|bolt)Artifact\b/i.test(passText) && !/<\/(?:crux|bolt)Artifact>/i.test(passText)))
+                  ) {
+                    emitDecision('Continuing output', `pass ${continues + 2}`);
+                    const prevLen = passText.length;
+                    const contMessages: OpenRouterMessage[] = [
+                      ...baseMessages,
+                      { role: 'assistant', content: passText },
+                      { role: 'user', content: CONTINUE_PROMPT },
+                    ];
+                    passFinishReason = await consumeOpenRouterStream(contMessages);
+                    if (passText.length === prevLen) break;
+                    continues++;
+                  }
+
+                  let mergedFullText = accumulatedRaw
+                    ? mergeArtifactResponses(accumulatedRaw, passText)
+                    : passText;
+
+                  const resolvedImgResult = await resolveImageActionsInText(
+                    mergedFullText,
+                    resolvedGeminiKey,
+                    resolvedImgbbKey,
+                    emitDecision
+                  );
+                  mergedFullText = resolvedImgResult.text;
+
+                  emit({
+                    type: 'done',
+                    text: mergedFullText,
+                    model: selectedTier.label,
+                    requestedStack: stack,
+                    generatedImageLinks:
+                      resolvedImgResult.hostedLinks.length > 0 ? resolvedImgResult.hostedLinks : undefined,
+                  });
+                  controller.close();
+                  return;
+                }
+
+                const model = genAI!.getGenerativeModel({
                   model: modelName,
                   systemInstruction,
                 });
@@ -945,7 +1333,7 @@ export async function POST(req: NextRequest) {
 
                 const resolvedImgResult = await resolveImageActionsInText(
                   mergedFullText,
-                  resolvedApiKey,
+                  resolvedGeminiKey,
                   resolvedImgbbKey,
                   emitDecision
                 );
@@ -1114,7 +1502,79 @@ export async function POST(req: NextRequest) {
 
     for (const modelName of candidateModels) {
       try {
-        const model = genAI.getGenerativeModel({
+        if (isOpenRouter) {
+          const promptText = buildPromptText(uploadedUserImages);
+          let orMessages = buildOpenRouterMessages(promptText, validImages.length > 0);
+          let completionRes: Response;
+
+          try {
+            completionRes = await callOpenRouterCompletion({
+              apiKey: resolvedOpenRouterKey,
+              model: modelName,
+              messages: orMessages,
+              stream: false,
+            });
+          } catch (orErr) {
+            const errStr = orErr instanceof Error ? orErr.message : String(orErr);
+            if (validImages.length > 0 && errStr.includes('OpenRouter 400')) {
+              orMessages = buildOpenRouterMessages(promptText, false);
+              completionRes = await callOpenRouterCompletion({
+                apiKey: resolvedOpenRouterKey,
+                model: modelName,
+                messages: orMessages,
+                stream: false,
+              });
+            } else {
+              throw orErr;
+            }
+          }
+
+          let completionJson = await completionRes.json();
+          let fullText: string = completionJson?.choices?.[0]?.message?.content || '';
+          let finishReason: string | undefined = completionJson?.choices?.[0]?.finish_reason;
+
+          let continues = 0;
+          const maxContinues = 3;
+          while (
+            continues < maxContinues &&
+            (finishReason === 'length' ||
+              (/<(?:crux|bolt)Artifact\b/i.test(fullText) && !/<\/(?:crux|bolt)Artifact>/i.test(fullText)))
+          ) {
+            const contRes = await callOpenRouterCompletion({
+              apiKey: resolvedOpenRouterKey,
+              model: modelName,
+              messages: [
+                ...orMessages,
+                { role: 'assistant', content: fullText },
+                { role: 'user', content: CONTINUE_PROMPT },
+              ],
+              stream: false,
+            });
+            completionJson = await contRes.json();
+            const nextText = completionJson?.choices?.[0]?.message?.content || '';
+            finishReason = completionJson?.choices?.[0]?.finish_reason;
+            if (!nextText.trim()) break;
+            fullText += '\n' + nextText;
+            continues++;
+          }
+
+          const resolvedImgResult = await resolveImageActionsInText(
+            fullText,
+            resolvedGeminiKey,
+            resolvedImgbbKey
+          );
+          fullText = resolvedImgResult.text;
+
+          return NextResponse.json({
+            text: fullText,
+            model: selectedTier.label,
+            requestedStack: stack,
+            uploadedImages: uploadedUserImages,
+            generatedImageLinks: resolvedImgResult.hostedLinks,
+          });
+        }
+
+        const model = genAI!.getGenerativeModel({
           model: modelName,
           systemInstruction,
         });
@@ -1143,7 +1603,7 @@ export async function POST(req: NextRequest) {
           continues++;
         }
 
-        const resolvedImgResult = await resolveImageActionsInText(fullText, resolvedApiKey, resolvedImgbbKey);
+        const resolvedImgResult = await resolveImageActionsInText(fullText, resolvedGeminiKey, resolvedImgbbKey);
         fullText = resolvedImgResult.text;
 
         return NextResponse.json({
