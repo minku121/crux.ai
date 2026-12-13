@@ -32,6 +32,7 @@ interface TerminalProps {
   shouldAutoRun?: boolean;
   onFileChange?: (path: string, content: string) => void;
   onServerReady?: (url: string) => void;
+  onEntriesChange?: (entries: Array<{ command: string; output: string; type: 'success' | 'error' | 'info' }>) => void;
 }
 
 export function Terminal({
@@ -42,6 +43,7 @@ export function Terminal({
   shouldAutoRun = false,
   onFileChange,
   onServerReady,
+  onEntriesChange,
 }: TerminalProps) {
   const [history, setHistory] = useState<TerminalEntry[]>([
     {
@@ -351,7 +353,17 @@ export function Terminal({
     if (terminalRef.current) {
       terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
     }
-  }, [history]);
+    onEntriesChange?.(
+      history
+        .filter((item) => item.id !== 'init')
+        .slice(-10)
+        .map((item) => ({
+          command: item.command,
+          output: item.output,
+          type: item.type,
+        }))
+    );
+  }, [history, onEntriesChange]);
 
   useEffect(() => {
     if (webContainerLogs.length < syncedLogCountRef.current) {
@@ -366,7 +378,11 @@ export function Terminal({
           id: `wc-${Date.now()}-${i}`,
           command: '[WebContainer]',
           output: log,
-          type: (log.includes('Error') || log.includes('failed') ? 'error' : 'success') as 'error' | 'success',
+          type: (/(?:error:|failed|syntax ?error|unexpected token|cannot find|module not found|exited with code [1-9]|build error|\berr!\b)/i.test(
+            log
+          )
+            ? 'error'
+            : 'success') as 'error' | 'success',
         })),
       ]);
     }

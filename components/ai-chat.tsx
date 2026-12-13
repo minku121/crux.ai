@@ -25,6 +25,7 @@ import {
   RotateCcw,
   Square,
   Loader2,
+  Wrench,
 } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { ChatMarkdown } from '@/components/chat-markdown';
@@ -39,6 +40,11 @@ import {
   ConcreteStack,
   STACK_LABELS,
 } from '@/lib/parse-artifact';
+import {
+  collectRuntimeDiagnostics,
+  formatDiagnosticsReport,
+  type RuntimeDiagnosticsSnapshot,
+} from '@/lib/validate-workspace';
 
 interface DecisionItem {
   id: string;
@@ -270,6 +276,7 @@ interface AIChatProps {
   onGenerateFiles: (files: ProjectFiles, shellCommands?: string[], detectedStack?: ConcreteStack) => void;
   onSelectFile?: (path: string) => void;
   onGeneratingChange?: (generating: boolean) => void;
+  runtimeDiagnostics?: RuntimeDiagnosticsSnapshot;
 }
 
 const QUICK_PROMPTS_BY_STACK: Record<TechStack, string[]> = {
@@ -392,6 +399,7 @@ export function AIChat({
   onGenerateFiles,
   onSelectFile,
   onGeneratingChange,
+  runtimeDiagnostics,
 }: AIChatProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
@@ -415,6 +423,11 @@ export function AIChat({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
   const userCancelledRef = useRef(false);
+  const runtimeDiagnosticsRef = useRef(runtimeDiagnostics);
+  runtimeDiagnosticsRef.current = runtimeDiagnostics;
+  const autoRepairCountRef = useRef(0);
+  const [pendingRuntimeCheck, setPendingRuntimeCheck] = useState(false);
+  const sendPromptRef = useRef<typeof sendPrompt | null>(null);
   const onGenerateFilesRef = useRef(onGenerateFiles);
   onGenerateFilesRef.current = onGenerateFiles;
 
@@ -533,7 +546,7 @@ export function AIChat({
   const sendPrompt = async (
     promptText: string,
     imagesOverride?: ImageAttachment[],
-    resumeOpts?: { partialRaw?: string; replaceErrorMessageId?: string }
+    resumeOpts?: { partialRaw?: string; replaceErrorMessageId?: string; isAutoRepair?: boolean }
   ) => {
     const trimmed = promptText.trim();
     const imagesToSend = imagesOverride ?? attachedImages;
@@ -541,6 +554,11 @@ export function AIChat({
 
     userCancelledRef.current = false;
     const isManualResume = Boolean(resumeOpts?.replaceErrorMessageId);
+    const isAutoRepair = Boolean(resumeOpts?.isAutoRepair);
+    if (!isAutoRepair) {
+      autoRepairCountRef.current = 0;
+    }
+    setPendingRuntimeCheck(false);
     const userMessageId = Date.now().toString();
 
     const historySnapshot = messages
@@ -579,7 +597,9 @@ export function AIChat({
     setStreamDecisions([]);
     setStreamChars(0);
     setStreamElapsedMs(0);
-    setRecoveryNotice(null);
+    if (!isAutoRepair) {
+      setRecoveryNotice(null);
+    }
     setLoading(true);
 
     const startedAt = Date.now();
@@ -661,6 +681,7 @@ export function AIChat({
               stack: selectedStack,
               history: historySnapshot,
               currentFiles: workingFiles,
+              runtimeDiagnostics: runtimeDiagnosticsRef.current,
               partialResponse: accumulatedPartialRaw || undefined,
               resumeAttempt: clientAttempt,
               apiKey: apiKey.trim() || undefined,
@@ -935,6 +956,9 @@ export function AIChat({
         if (generatedPaths.length > 0 || mergedShellCommands.length > 0) {
           onGenerateFilesRef.current(mergedFiles, mergedShellCommands, parsed.stack || lastInferredStack);
           setAppliedMessageIds((prev) => new Set([...prev, assistantId]));
+          if (!isAutoRepair && generatedPaths.length > 0 && autoRepairCountRef.current < 1) {
+            setPendingRuntimeCheck(true);
+          }
         }
         return;
       }
@@ -998,6 +1022,52 @@ export function AIChat({
       setLoading(false);
     }
   };
+  sendPromptRef.current = sendPrompt;
+
+  useEffect(() => {
+    if (!pendingRuntimeCheck || loading) return;
+    const errors = collectRuntimeDiagnostics(runtimeDiagnostics).filter((d) => d.severity === 'error');
+    if (errors.length > 0 && autoRepairCountRef.current < 1) {
+      const timer = setTimeout(() => {
+        const latestErrors = collectRuntimeDiagnostics(runtimeDiagnosticsRef.current).filter(
+          (d) => d.severity === 'error'
+        );
+        if (latestErrors.length === 0 || autoRepairCountRef.current >= 1) {
+          setPendingRuntimeCheck(false);
+          return;
+        }
+        autoRepairCountRef.current = 1;
+        setPendingRuntimeCheck(false);
+        setRecoveryNotice({
+          message: 'Detected WebContainer/Terminal error — diagnosing and deciding next fix...',
+          savedFilesCount: Object.keys(files).length,
+        });
+        const report = formatDiagnosticsReport(latestErrors);
+        void sendPromptRef.current?.(
+          `WebContainer/Terminal reported error(s) after generation:\n${report}\n\nInspect the WebContainer and Terminal diagnostics above (ignore Instant Preview), decide the required next action (fix broken files/syntax/imports, update dependencies, and/or emit shell commands), and output the complete fix.`,
+          undefined,
+          { isAutoRepair: true }
+        );
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+
+    const wcStatus = runtimeDiagnostics?.webContainer?.status;
+    const wcWaitMs =
+      wcStatus === 'booting' || wcStatus === 'installing'
+        ? 18_000
+        : wcStatus === 'running'
+          ? 5_000
+          : 2_500;
+    const settleTimer = setTimeout(() => {
+      setPendingRuntimeCheck(false);
+    }, wcWaitMs);
+    return () => clearTimeout(settleTimer);
+  }, [pendingRuntimeCheck, loading, runtimeDiagnostics]);
+
+  const activeRuntimeErrors = collectRuntimeDiagnostics(runtimeDiagnostics).filter(
+    (d) => d.severity === 'error'
+  );
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1358,6 +1428,33 @@ export function AIChat({
           )}
         </div>
       </ScrollArea>
+
+      {!loading && activeRuntimeErrors.length > 0 && (
+        <div className="mx-2.5 mb-2 flex items-center justify-between gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-medium">
+              {activeRuntimeErrors[0].message.split('\n')[0]}
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            onClick={() =>
+              void sendPrompt(
+                `WebContainer/Terminal reported error(s):\n\n${formatDiagnosticsReport(
+                  activeRuntimeErrors
+                )}\n\nIgnore Instant Preview, inspect these WebContainer/Terminal errors, decide the required next action (code/config fix and/or shell commands), and output the complete fix.`
+              )
+            }
+            className="h-6 px-2 text-[11px] gap-1 shrink-0"
+          >
+            <Wrench className="h-3 w-3" />
+            Fix with AI
+          </Button>
+        </div>
+      )}
 
       <form
         onSubmit={handleSubmit}

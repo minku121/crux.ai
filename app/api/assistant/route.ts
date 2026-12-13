@@ -1,15 +1,24 @@
 import { BASE_PROMPT, CONTINUE_PROMPT, getSystemPrompt } from '@/prompts/system-prompt';
 import { NextRequest, NextResponse } from 'next/server';
-import { GoogleGenerativeAI, type Part } from '@google/generative-ai';
+import { GoogleGenerativeAI, SchemaType, type Part, type Tool } from '@google/generative-ai';
 import { deflateSync } from 'zlib';
 import {
   extractPartialArtifactCheckpoint,
   isDataUrl,
   isRasterImageFile,
   mergeArtifactResponses,
+  parseCruxArtifactResponse,
   type PartialArtifactCheckpoint,
+  type ProjectFiles,
   type TechStack,
 } from '@/lib/parse-artifact';
+import {
+  collectRuntimeDiagnostics,
+  formatDiagnosticsReport,
+  type RuntimeDiagnosticsSnapshot,
+  type WorkspaceDiagnostic,
+} from '@/lib/validate-workspace';
+import { validateWorkspaceFilesServer } from '@/lib/validate-workspace-server';
 import { uploadBase64ToImgBB } from '@/lib/imgbb';
 
 type WorkspaceFileMap = Record<string, { content: string; language?: string }>;
@@ -35,6 +44,7 @@ interface RequestBody {
   images?: ImageAttachment[];
   history?: ChatHistoryItem[];
   currentFiles?: WorkspaceFileMap;
+  runtimeDiagnostics?: RuntimeDiagnosticsSnapshot;
   partialResponse?: string;
   resumeAttempt?: number;
   stack?: TechStack;
@@ -352,9 +362,143 @@ type OpenRouterMessageContent =
   | string
   | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }>;
 
+interface OpenRouterToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
 interface OpenRouterMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: OpenRouterMessageContent;
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: OpenRouterMessageContent | null;
+  tool_calls?: OpenRouterToolCall[];
+  tool_call_id?: string;
+}
+
+const GEMINI_DIAGNOSTICS_TOOLS: Tool[] = [
+  {
+    functionDeclarations: [
+      {
+        name: 'inspect_workspace_diagnostics',
+        description:
+          'Inspects TypeScript/JSX AST syntax errors, unresolved imports, WebContainer build/dev server logs, and Terminal command output (ignoring client Instant Preview shims).',
+        parameters: {
+          type: SchemaType.OBJECT,
+          properties: {
+            focus: {
+              type: SchemaType.STRING,
+              description: 'Optional focus: "all", "syntax", "webcontainer", or "terminal".',
+            },
+          },
+        },
+      },
+    ],
+  },
+];
+
+const OPENROUTER_DIAGNOSTICS_TOOLS = [
+  {
+    type: 'function' as const,
+    function: {
+      name: 'inspect_workspace_diagnostics',
+      description:
+        'Inspects TypeScript/JSX AST syntax errors, unresolved imports, WebContainer build/dev server logs, and Terminal command output (ignoring client Instant Preview shims).',
+      parameters: {
+        type: 'object',
+        properties: {
+          focus: {
+            type: 'string',
+            description: 'Optional focus: "all", "syntax", "webcontainer", or "terminal".',
+          },
+        },
+      },
+    },
+  },
+];
+
+function toProjectFilesMap(files?: WorkspaceFileMap): ProjectFiles {
+  const out: ProjectFiles = {};
+  if (!files) return out;
+  for (const [k, v] of Object.entries(files)) {
+    if (!v || typeof v.content !== 'string') continue;
+    out[k] = {
+      content: v.content,
+      language: v.language || 'plaintext',
+    };
+  }
+  return out;
+}
+
+async function runDiagnosticsToolReport(
+  baseFiles: WorkspaceFileMap,
+  generatedRawText: string,
+  runtimeSnapshot?: RuntimeDiagnosticsSnapshot
+): Promise<string> {
+  const generated = generatedRawText.trim()
+    ? parseCruxArtifactResponse(generatedRawText).files
+    : {};
+  const merged = { ...toProjectFilesMap(baseFiles), ...generated };
+  const staticDiags = await validateWorkspaceFilesServer(merged);
+  return formatDiagnosticsReport(staticDiags, runtimeSnapshot);
+}
+
+function formatRuntimeDiagnosticsContext(snapshot?: RuntimeDiagnosticsSnapshot): string {
+  const runtimeDiags = collectRuntimeDiagnostics(snapshot);
+  if (runtimeDiags.length === 0) return '';
+  return `\n<runtime_diagnostics>\n${formatDiagnosticsReport([], snapshot)}\n</runtime_diagnostics>\n`;
+}
+
+async function validateAndBuildRepairRequest(
+  baseFiles: WorkspaceFileMap,
+  mergedFullText: string,
+  runtimeSnapshot?: RuntimeDiagnosticsSnapshot
+): Promise<{ errors: WorkspaceDiagnostic[]; prompt?: string }> {
+  const parsed = parseCruxArtifactResponse(mergedFullText);
+  const generatedPaths = Object.keys(parsed.files);
+  if (generatedPaths.length === 0) {
+    return { errors: [] };
+  }
+
+  const candidateFiles: ProjectFiles = {
+    ...toProjectFilesMap(baseFiles),
+    ...parsed.files,
+  };
+  const allDiags = await validateWorkspaceFilesServer(candidateFiles);
+  const errors = allDiags.filter((d) => d.severity === 'error');
+  if (errors.length === 0) {
+    return { errors: [] };
+  }
+
+  const offendingPaths = Array.from(
+    new Set(errors.map((e) => e.filePath).filter((p): p is string => Boolean(p && candidateFiles[p])))
+  ).slice(0, 4);
+
+  const fileContextBlocks = offendingPaths
+    .map((p) => {
+      const numbered = candidateFiles[p].content
+        .split(/\r?\n/)
+        .map((line, i) => `${i + 1}: ${line}`)
+        .join('\n');
+      return `<file path="${p}">\n${numbered}\n</file>`;
+    })
+    .join('\n\n');
+
+  const runtimeSection = formatRuntimeDiagnosticsContext(runtimeSnapshot);
+  const stackName = parsed.stack || 'react';
+
+  const prompt = `BUILD VALIDATION FAILED on your generated workspace. Fix ALL reported syntax, JSON, or missing-import errors below before responding cleanly:
+
+${formatDiagnosticsReport(errors)}
+${runtimeSection}
+${fileContextBlocks ? `Offending file contents (with line numbers):\n${fileContextBlocks}\n\n` : ''}REPAIR INSTRUCTIONS:
+1. Fix every syntax, JSX, JSON, and import error listed above completely (check balanced braces, parentheses, JSX closing tags, valid string literals, and valid imports).
+2. Output ONLY the fixed file(s) using <cruxAction type="file" filePath="...">...</cruxAction> wrapped inside a single <cruxArtifact id="project-repair" title="Build Error Repair" stack="${stackName}">...</cruxArtifact> block, plus a brief one-line confirmation.
+3. Do NOT omit unchanged code inside any file you output—always write the COMPLETE valid file content.`;
+
+  return { errors, prompt };
 }
 
 const OPENROUTER_CHAT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
@@ -373,31 +517,46 @@ async function callOpenRouterCompletion(opts: {
   model: string;
   messages: OpenRouterMessage[];
   stream: boolean;
+  tools?: typeof OPENROUTER_DIAGNOSTICS_TOOLS;
   signal?: AbortSignal;
 }): Promise<Response> {
-  const { apiKey, model, messages, stream, signal } = opts;
-  const res = await fetch(OPENROUTER_CHAT_ENDPOINT, {
-    method: 'POST',
-    headers: buildOpenRouterHeaders(apiKey),
-    signal,
-    body: JSON.stringify({
+  const { apiKey, model, messages, stream, tools, signal } = opts;
+  const doFetch = async (includeTools: boolean) => {
+    const bodyObj: Record<string, unknown> = {
       model,
       messages,
       reasoning: { effort: 'medium' },
       stream,
-    }),
-  });
+    };
+    if (includeTools && tools && tools.length > 0) {
+      bodyObj.tools = tools;
+    }
+    const res = await fetch(OPENROUTER_CHAT_ENDPOINT, {
+      method: 'POST',
+      headers: buildOpenRouterHeaders(apiKey),
+      signal,
+      body: JSON.stringify(bodyObj),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => null);
+      const errMsg =
+        errBody?.error?.message ||
+        errBody?.message ||
+        `OpenRouter request failed with status ${res.status}`;
+      throw new Error(`OpenRouter ${res.status}: ${errMsg}`);
+    }
+    return res;
+  };
 
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => null);
-    const errMsg =
-      errBody?.error?.message ||
-      errBody?.message ||
-      `OpenRouter request failed with status ${res.status}`;
-    throw new Error(`OpenRouter ${res.status}: ${errMsg}`);
+  try {
+    return await doFetch(Boolean(tools?.length));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (tools?.length && msg.includes('OpenRouter 400')) {
+      return await doFetch(false);
+    }
+    throw err;
   }
-
-  return res;
 }
 
 const IMAGE_GENERATION_MODELS = [
@@ -640,8 +799,13 @@ CRITICAL RESPONSE RULES:
 - For raster images (banners, photos, artwork, avatars, textures, or standalone image requests), emit <cruxAction type="image" filePath="public/images/example.png">Detailed visual prompt for the image</cruxAction> (for plain HTML projects, use "images/example.png") and reference that path in your HTML/CSS/React code (e.g. "/images/example.png" or "./images/example.png").
 - For vector logos, icons, and diagrams, emit <cruxAction type="file" filePath="public/logo.svg">...</cruxAction> with inline SVG markup.
 - Never put markdown \`\`\` fences inside <cruxAction> tags.
-- Always provide complete, runnable code with no TODOs or truncated placeholders.
-- Keep explanations concise outside the <cruxArtifact> tag.`;
+- Always provide complete, runnable, syntactically valid TypeScript/JSX code with no unclosed braces/tags, TODOs, or truncated placeholders.
+- Keep explanations concise outside the <cruxArtifact> tag.
+
+DIAGNOSTICS & SELF-VERIFICATION TOOL:
+- You have access to the function tool \`inspect_workspace_diagnostics\`, which inspects TypeScript/JSX AST syntax errors, unresolved imports, WebContainer build/dev server logs, and Terminal output.
+- Focus on real WebContainer & Terminal errors (do not treat client-side Instant Preview shim limitations as real build failures).
+- Whenever diagnosing a WebContainer or Terminal error, inspect \`inspect_workspace_diagnostics\` or any \`<runtime_diagnostics>\` context provided, then decide the next concrete action: output the fixed file(s), update \`package.json\`/config, and/or emit \`<cruxAction type="shell">\` commands (such as \`npm install\` or \`npm run dev\`).`;
 }
 
 function buildFilesContext(currentFiles?: Record<string, { content: string; language?: string }>): string {
@@ -762,13 +926,16 @@ export async function POST(req: NextRequest) {
       checkpoint?: PartialArtifactCheckpoint | null
     ): string => {
       const dynamicFilesContext = buildFilesContext(filesForPrompt);
+      const runtimeDiagnosticsBlock = formatRuntimeDiagnosticsContext(body.runtimeDiagnostics);
       if (checkpoint && (checkpoint.completedFilePaths.length > 0 || checkpoint.incompleteAction || checkpoint.hasArtifactTag)) {
-        return buildResumeInstruction(
-          effectivePrompt,
-          checkpoint,
-          stack,
-          dynamicFilesContext,
-          hostedUserImages
+        return (
+          buildResumeInstruction(
+            effectivePrompt,
+            checkpoint,
+            stack,
+            dynamicFilesContext,
+            hostedUserImages
+          ) + runtimeDiagnosticsBlock
         );
       }
 
@@ -782,7 +949,7 @@ export async function POST(req: NextRequest) {
             : '';
         imageInstruction = `\nReference image(s) attached (${validImages.length}): analyze the visual hierarchy, layout, colors, spacing, and components carefully.${hostedList}`;
       }
-      return `${dynamicFilesContext}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
+      return `${dynamicFilesContext}${runtimeDiagnosticsBlock}Requested stack mode: ${stack}${imageInstruction}\nUser request: ${effectivePrompt}`;
     };
 
     const buildUserParts = (
@@ -977,7 +1144,12 @@ export async function POST(req: NextRequest) {
                   let baseMessages = buildOpenRouterMessages(promptText, validImages.length > 0);
                   let passFinishReason: string | null = null;
 
-                  const consumeOpenRouterStream = async (messagesInput: OpenRouterMessage[]): Promise<string | null> => {
+                  const consumeOpenRouterStream = async (
+                    messagesInput: OpenRouterMessage[],
+                    opts?: { allowTools?: boolean; appendToPassText?: boolean }
+                  ): Promise<{ finishReason: string | null; toolCalls: OpenRouterToolCall[]; turnText: string }> => {
+                    const allowTools = opts?.allowTools ?? false;
+                    const appendToPassText = opts?.appendToPassText ?? true;
                     const streamAbort = new AbortController();
                     const onReqAbort = () => streamAbort.abort();
                     req.signal.addEventListener('abort', onReqAbort, { once: true });
@@ -986,6 +1158,25 @@ export async function POST(req: NextRequest) {
                     const heartbeatTimer = setInterval(() => {
                       emit({ type: 'heartbeat', elapsedMs: Date.now() - streamStartTime });
                     }, HEARTBEAT_INTERVAL_MS);
+
+                    let turnText = '';
+                    const toolCallMap = new Map<number, OpenRouterToolCall>();
+
+                    const accumulateToolCallDeltas = (rawDeltas: any) => {
+                      if (!Array.isArray(rawDeltas)) return;
+                      for (const deltaTc of rawDeltas) {
+                        const idx = typeof deltaTc?.index === 'number' ? deltaTc.index : 0;
+                        const existing = toolCallMap.get(idx) || {
+                          id: deltaTc?.id || `call_${idx}`,
+                          type: 'function' as const,
+                          function: { name: '', arguments: '' },
+                        };
+                        if (deltaTc?.id) existing.id = deltaTc.id;
+                        if (deltaTc?.function?.name) existing.function.name += deltaTc.function.name;
+                        if (deltaTc?.function?.arguments) existing.function.arguments += deltaTc.function.arguments;
+                        toolCallMap.set(idx, existing);
+                      }
+                    };
 
                     try {
                       let upstreamRes: Response;
@@ -996,6 +1187,7 @@ export async function POST(req: NextRequest) {
                             model: modelName,
                             messages: msgs,
                             stream: true,
+                            tools: allowTools ? OPENROUTER_DIAGNOSTICS_TOOLS : undefined,
                             signal: streamAbort.signal,
                           }),
                           new Promise<never>((_, reject) => {
@@ -1098,6 +1290,11 @@ export async function POST(req: NextRequest) {
                               finishReason = String(choice.finish_reason);
                             }
 
+                            if (choice?.delta?.tool_calls || choice?.message?.tool_calls) {
+                              hasReceivedChunk = true;
+                              accumulateToolCallDeltas(choice?.delta?.tool_calls || choice?.message?.tool_calls);
+                            }
+
                             const hasReasoningDelta = Boolean(
                               choice?.delta?.reasoning ||
                               (Array.isArray(choice?.delta?.reasoning_details) &&
@@ -1121,13 +1318,19 @@ export async function POST(req: NextRequest) {
                             if (!deltaText) continue;
 
                             hasReceivedChunk = true;
-                            passText += deltaText;
-                            scanDecisions();
+                            turnText += deltaText;
+                            if (appendToPassText) {
+                              passText += deltaText;
+                              scanDecisions();
+                            }
 
                             const now = Date.now();
                             if (now - lastProgressEmit >= 120) {
                               lastProgressEmit = now;
-                              emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
+                              emit({
+                                type: 'progress',
+                                chars: accumulatedRaw.length + passText.length + (appendToPassText ? 0 : turnText.length),
+                              });
                             }
                           }
                         }
@@ -1141,10 +1344,16 @@ export async function POST(req: NextRequest) {
                               if (tailChoice?.finish_reason) {
                                 finishReason = String(tailChoice.finish_reason);
                               }
+                              if (tailChoice?.delta?.tool_calls || tailChoice?.message?.tool_calls) {
+                                accumulateToolCallDeltas(tailChoice?.delta?.tool_calls || tailChoice?.message?.tool_calls);
+                              }
                               const tailText = tailChoice?.delta?.content || tailChoice?.message?.content || '';
                               if (tailText) {
-                                passText += tailText;
-                                scanDecisions();
+                                turnText += tailText;
+                                if (appendToPassText) {
+                                  passText += tailText;
+                                  scanDecisions();
+                                }
                               }
                             } catch {
                               // ignore malformed partial SSE tail
@@ -1152,8 +1361,15 @@ export async function POST(req: NextRequest) {
                           }
                         }
 
-                        emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
-                        return finishReason;
+                        emit({
+                          type: 'progress',
+                          chars: accumulatedRaw.length + passText.length + (appendToPassText ? 0 : turnText.length),
+                        });
+                        const toolCalls = Array.from(toolCallMap.entries())
+                          .sort((a, b) => a[0] - b[0])
+                          .map(([, tc]) => tc)
+                          .filter((tc) => tc.function.name.trim().length > 0);
+                        return { finishReason, toolCalls, turnText };
                       } finally {
                         try {
                           await reader.cancel();
@@ -1168,7 +1384,46 @@ export async function POST(req: NextRequest) {
                     }
                   };
 
-                  passFinishReason = await consumeOpenRouterStream(baseMessages);
+                  let orConversation: OpenRouterMessage[] = [...baseMessages];
+                  let orResult = await consumeOpenRouterStream(orConversation, { allowTools: true });
+                  passFinishReason = orResult.finishReason;
+
+                  let toolRound = 0;
+                  const maxToolRounds = 2;
+                  while (toolRound < maxToolRounds && orResult.toolCalls.length > 0) {
+                    orConversation = [
+                      ...orConversation,
+                      {
+                        role: 'assistant',
+                        content: orResult.turnText || null,
+                        tool_calls: orResult.toolCalls,
+                      },
+                    ];
+
+                    const currentDraft = accumulatedRaw
+                      ? mergeArtifactResponses(accumulatedRaw, passText)
+                      : passText;
+
+                    for (const tc of orResult.toolCalls) {
+                      emitDecision('Inspecting workspace diagnostics', tc.function.name);
+                      const toolReport = await runDiagnosticsToolReport(
+                        workingFiles,
+                        currentDraft,
+                        body.runtimeDiagnostics
+                      );
+                      orConversation.push({
+                        role: 'tool',
+                        tool_call_id: tc.id,
+                        content: toolReport,
+                      });
+                    }
+
+                    toolRound++;
+                    orResult = await consumeOpenRouterStream(orConversation, {
+                      allowTools: toolRound < maxToolRounds,
+                    });
+                    passFinishReason = orResult.finishReason;
+                  }
 
                   let continues = 0;
                   const maxContinues = 3;
@@ -1180,11 +1435,12 @@ export async function POST(req: NextRequest) {
                     emitDecision('Continuing output', `pass ${continues + 2}`);
                     const prevLen = passText.length;
                     const contMessages: OpenRouterMessage[] = [
-                      ...baseMessages,
+                      ...orConversation,
                       { role: 'assistant', content: passText },
                       { role: 'user', content: CONTINUE_PROMPT },
                     ];
-                    passFinishReason = await consumeOpenRouterStream(contMessages);
+                    const contResult = await consumeOpenRouterStream(contMessages, { allowTools: false });
+                    passFinishReason = contResult.finishReason;
                     if (passText.length === prevLen) break;
                     continues++;
                   }
@@ -1201,6 +1457,29 @@ export async function POST(req: NextRequest) {
                   );
                   mergedFullText = resolvedImgResult.text;
 
+                  const repairCheck = await validateAndBuildRepairRequest(
+                    workingFiles,
+                    mergedFullText,
+                    body.runtimeDiagnostics
+                  );
+                  if (repairCheck.errors.length > 0 && repairCheck.prompt) {
+                    emitDecision(
+                      'Diagnosed build error',
+                      `${repairCheck.errors.length} issue${repairCheck.errors.length === 1 ? '' : 's'} — auto-repairing`
+                    );
+                    const repairResult = await consumeOpenRouterStream(
+                      [
+                        ...orConversation,
+                        { role: 'assistant', content: mergedFullText },
+                        { role: 'user', content: repairCheck.prompt },
+                      ],
+                      { allowTools: false, appendToPassText: false }
+                    );
+                    if (repairResult.turnText.trim()) {
+                      mergedFullText = mergeArtifactResponses(mergedFullText, repairResult.turnText);
+                    }
+                  }
+
                   emit({
                     type: 'done',
                     text: mergedFullText,
@@ -1216,13 +1495,18 @@ export async function POST(req: NextRequest) {
                 const model = genAI!.getGenerativeModel({
                   model: modelName,
                   systemInstruction,
+                  tools: GEMINI_DIAGNOSTICS_TOOLS,
                 });
 
                 const chat = model.startChat({
                   history: formattedHistory,
                 });
 
-                const consumeStream = async (messageInput: string | Array<string | Part>) => {
+                const consumeStream = async (
+                  messageInput: string | Array<string | Part>,
+                  opts?: { appendToPassText?: boolean }
+                ) => {
+                  const appendToPassText = opts?.appendToPassText ?? true;
                   let streamTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
                   const heartbeatTimer = setInterval(() => {
                     emit({ type: 'heartbeat', elapsedMs: Date.now() - streamStartTime });
@@ -1249,6 +1533,7 @@ export async function POST(req: NextRequest) {
 
                   const iterator = streamResult.stream[Symbol.asyncIterator]();
                   let hasReceivedChunk = false;
+                  let turnText = '';
 
                   try {
                     while (true) {
@@ -1273,23 +1558,38 @@ export async function POST(req: NextRequest) {
 
                       if (nextResult.done) break;
 
-                      const chunkText = nextResult.value.text();
-                      if (!chunkText) continue;
+                      let chunkText = '';
+                      try {
+                        chunkText = nextResult.value.text();
+                      } catch {
+                        chunkText = '';
+                      }
+                      const hasCalls = Boolean(nextResult.value.functionCalls?.()?.length);
+                      if (!chunkText && !hasCalls) continue;
 
                       hasReceivedChunk = true;
-                      passText += chunkText;
-                      scanDecisions();
+                      if (chunkText) {
+                        turnText += chunkText;
+                        if (appendToPassText) {
+                          passText += chunkText;
+                          scanDecisions();
+                        }
+                      }
 
                       const now = Date.now();
                       if (now - lastProgressEmit >= 120) {
                         lastProgressEmit = now;
-                        const totalChars = accumulatedRaw.length + passText.length;
+                        const totalChars =
+                          accumulatedRaw.length + passText.length + (appendToPassText ? 0 : turnText.length);
                         emit({ type: 'progress', chars: totalChars });
                       }
                     }
 
-                    emit({ type: 'progress', chars: accumulatedRaw.length + passText.length });
-                    return await Promise.race([
+                    emit({
+                      type: 'progress',
+                      chars: accumulatedRaw.length + passText.length + (appendToPassText ? 0 : turnText.length),
+                    });
+                    const response = await Promise.race([
                       streamResult.response,
                       new Promise<never>((_, reject) => {
                         streamTimeoutTimer = setTimeout(() => {
@@ -1297,6 +1597,7 @@ export async function POST(req: NextRequest) {
                         }, INTER_CHUNK_STALL_TIMEOUT_MS);
                       }),
                     ]);
+                    return { response, turnText };
                   } catch (innerErr) {
                     try {
                       await iterator.return?.(undefined as never);
@@ -1311,7 +1612,36 @@ export async function POST(req: NextRequest) {
                 };
 
                 const inputParts = buildUserParts(uploadedUserImages, workingFiles, activeCheckpoint);
-                let response = await consumeStream(inputParts);
+                let geminiResult = await consumeStream(inputParts);
+                let response = geminiResult.response;
+
+                let toolRound = 0;
+                const maxToolRounds = 2;
+                let fnCalls = response.functionCalls?.() || [];
+                while (toolRound < maxToolRounds && fnCalls.length > 0) {
+                  const currentDraft = accumulatedRaw
+                    ? mergeArtifactResponses(accumulatedRaw, passText)
+                    : passText;
+                  const fnResponseParts: Part[] = [];
+                  for (const fc of fnCalls) {
+                    emitDecision('Inspecting workspace diagnostics', fc.name);
+                    const toolReport = await runDiagnosticsToolReport(
+                      workingFiles,
+                      currentDraft,
+                      body.runtimeDiagnostics
+                    );
+                    fnResponseParts.push({
+                      functionResponse: {
+                        name: fc.name,
+                        response: { report: toolReport },
+                      },
+                    });
+                  }
+                  toolRound++;
+                  geminiResult = await consumeStream(fnResponseParts);
+                  response = geminiResult.response;
+                  fnCalls = response.functionCalls?.() || [];
+                }
 
                 let continues = 0;
                 const maxContinues = 3;
@@ -1322,7 +1652,8 @@ export async function POST(req: NextRequest) {
                 ) {
                   emitDecision('Continuing output', `pass ${continues + 2}`);
                   const prevLen = passText.length;
-                  response = await consumeStream(CONTINUE_PROMPT);
+                  geminiResult = await consumeStream(CONTINUE_PROMPT);
+                  response = geminiResult.response;
                   if (passText.length === prevLen) break;
                   continues++;
                 }
@@ -1338,6 +1669,22 @@ export async function POST(req: NextRequest) {
                   emitDecision
                 );
                 mergedFullText = resolvedImgResult.text;
+
+                const repairCheck = await validateAndBuildRepairRequest(
+                  workingFiles,
+                  mergedFullText,
+                  body.runtimeDiagnostics
+                );
+                if (repairCheck.errors.length > 0 && repairCheck.prompt) {
+                  emitDecision(
+                    'Diagnosed build error',
+                    `${repairCheck.errors.length} issue${repairCheck.errors.length === 1 ? '' : 's'} — auto-repairing`
+                  );
+                  const repairOut = await consumeStream(repairCheck.prompt, { appendToPassText: false });
+                  if (repairOut.turnText.trim()) {
+                    mergedFullText = mergeArtifactResponses(mergedFullText, repairOut.turnText);
+                  }
+                }
 
                 emit({
                   type: 'done',

@@ -30,6 +30,10 @@ interface CodeEditorProps {
   webContainerLoading?: boolean;
   webContainerError?: Error | null;
   onFileChange: (path: string, content: string) => void;
+  onPreviewReport?: (report: { status: 'ok' | 'error'; error?: string; filePath?: string; updatedAt: number }) => void;
+  onTerminalEntriesChange?: (
+    entries: Array<{ command: string; output: string; type: 'success' | 'error' | 'info' }>
+  ) => void;
 }
 
 type ViewMode = 'code' | 'split' | 'preview';
@@ -47,6 +51,8 @@ export function CodeEditor({
   webContainerLoading = false,
   webContainerError = null,
   onFileChange,
+  onPreviewReport,
+  onTerminalEntriesChange,
 }: CodeEditorProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [previewEngine, setPreviewEngine] = useState<PreviewEngine>('instant');
@@ -175,7 +181,7 @@ export function CodeEditor({
     <div className="h-full flex flex-col rounded-lg border border-border/50 bg-background overflow-hidden">
       <div className="flex-1 overflow-hidden relative">
         <div className={previewEngine === 'instant' ? 'h-full w-full' : 'hidden'}>
-          <Preview files={files} headerLeft={previewEngineToggle} />
+          <Preview files={files} headerLeft={previewEngineToggle} onRuntimeReport={onPreviewReport} />
         </div>
         <div className={previewEngine === 'webcontainer' ? 'h-full w-full' : 'hidden'}>
           <WebContainerPreview
@@ -323,6 +329,7 @@ export function CodeEditor({
                     autoCommandsBatch={manualRunBatchId}
                     shouldAutoRun={manualRunBatchId > 0}
                     onFileChange={onFileChange}
+                    onEntriesChange={onTerminalEntriesChange}
                     onServerReady={(url) => {
                       setExternalServerUrl(url);
                       setPreviewEngine('webcontainer');

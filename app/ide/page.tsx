@@ -23,7 +23,12 @@ import {
   STACK_LABELS,
 } from '@/lib/parse-artifact';
 import { useWebContainer } from '@/hooks/use-webcontainer';
-import { resetWebContainerSession, syncFilesToWebContainer } from '@/lib/webcontainer';
+import {
+  resetWebContainerSession,
+  subscribeWebContainerRuntime,
+  syncFilesToWebContainer,
+} from '@/lib/webcontainer';
+import type { RuntimeDiagnosticsSnapshot } from '@/lib/validate-workspace';
 
 function loadUploadedProject(): Promise<ProjectFiles | null> {
   return new Promise((resolve) => {
@@ -71,10 +76,27 @@ export default function IDEPage() {
   const [shellBatchId, setShellBatchId] = useState(0);
   const [aiBatchId, setAiBatchId] = useState(0);
   const [isAiGenerating, setIsAiGenerating] = useState(false);
+  const [webContainerDiag, setWebContainerDiag] = useState<
+    RuntimeDiagnosticsSnapshot['webContainer']
+  >({ status: 'idle', recentLogs: [] });
+  const [terminalEntries, setTerminalEntries] = useState<
+    Array<{ command: string; output: string; type: 'success' | 'error' | 'info' }>
+  >([]);
   const workspaceStackRef = useRef<ConcreteStack | null>(null);
   const filesRef = useRef<ProjectFiles>({});
   workspaceStackRef.current = workspaceStack;
   filesRef.current = files;
+
+  useEffect(() => {
+    return subscribeWebContainerRuntime((next) => {
+      setWebContainerDiag({
+        status: next.status,
+        url: next.url,
+        error: next.error,
+        recentLogs: next.logs.slice(-50),
+      });
+    });
+  }, []);
 
   const {
     webcontainer,
@@ -159,6 +181,7 @@ export default function IDEPage() {
     setWorkspaceStack(null);
     setShellCommands([]);
     setAiBatchId(0);
+    setTerminalEntries([]);
     resetWebContainerSession();
   };
 
@@ -381,6 +404,7 @@ export default function IDEPage() {
             webContainerLoading={webContainerLoading}
             webContainerError={webContainerError}
             onFileChange={handleFileChange}
+            onTerminalEntriesChange={setTerminalEntries}
           />
         </ResizablePanel>
         <ResizableHandle withHandle />
@@ -393,6 +417,10 @@ export default function IDEPage() {
           <AIChat
             files={files}
             selectedStack={selectedStack}
+            runtimeDiagnostics={{
+              webContainer: webContainerDiag,
+              terminal: { recentEntries: terminalEntries },
+            }}
             onStackChange={setSelectedStack}
             onGenerateFiles={handleGenerateFromAI}
             onSelectFile={handleFileSelect}

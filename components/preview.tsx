@@ -86,6 +86,7 @@ function rewriteHtmlAssetRefs(html: string, assetLookup: Record<string, string>)
 interface PreviewProps {
   files: ProjectFiles;
   headerLeft?: ReactNode;
+  onRuntimeReport?: (report: { status: 'ok' | 'error'; error?: string; filePath?: string; updatedAt: number }) => void;
 }
 
 function buildLocalModuleImportMap(files: ProjectFiles, scopePrefix = ''): string {
@@ -236,7 +237,10 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function buildReactRuntimePreview(files: ProjectFiles): string {
+function buildReactRuntimePreview(
+  files: ProjectFiles,
+  previewId = 0
+): { html: string; compileError?: { filePath: string; error: string } } {
   const { exactAssets, assetLookup } = buildAssetFiles(files);
 
   const cssContent = rewriteCssAssetUrls(
@@ -287,14 +291,17 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
         compiledModules[path] = result.code;
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        return `<!DOCTYPE html>
+        return {
+          compileError: { filePath: path, error: msg },
+          html: `<!DOCTYPE html>
 <html lang="en">
   <head><meta charset="UTF-8" /></head>
   <body style="margin:0;padding:24px;font-family:ui-monospace,Menlo,monospace;background:#0f172a;color:#fecaca;">
     <h3 style="margin:0 0 8px;color:#f87171;font-size:15px;">Compile Error in ${escapeHtml(path)}</h3>
     <pre style="white-space:pre-wrap;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);padding:14px;border-radius:8px;font-size:12px;">${escapeHtml(msg)}</pre>
   </body>
-</html>`;
+</html>`,
+        };
       }
     }
   }
@@ -327,7 +334,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
             </figure>`
         )
         .join('');
-      return `<!DOCTYPE html>
+      return {
+        html: `<!DOCTYPE html>
 <html lang="en">
   <head><meta charset="UTF-8" /></head>
   <body style="margin:0;padding:24px;background:#09090b;color:#e4e4e7;font-family:system-ui,sans-serif;">
@@ -335,10 +343,12 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       ${cards}
     </div>
   </body>
-</html>`;
+</html>`,
+      };
     }
 
-    return `<!DOCTYPE html>
+    return {
+      html: `<!DOCTYPE html>
 <html lang="en">
   <head><meta charset="UTF-8" /></head>
   <body style="margin:0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#0f172a;color:#e2e8f0;">
@@ -347,7 +357,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       <p style="margin:0;font-size:14px;color:#94a3b8;">Ask the AI Assistant to generate an app or create an <code>index.html</code> / <code>src/App.tsx</code> file.</p>
     </div>
   </body>
-</html>`;
+</html>`,
+    };
   }
 
   let extraImports: string[] = [];
@@ -413,7 +424,8 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       /createRoot|ReactDOM\.render/.test(sourceFiles[entryFile])
   );
 
-  return `<!DOCTYPE html>
+  return {
+    html: `<!DOCTYPE html>
 <html lang="en"${htmlClassAttr}>
   <head>
     <meta charset="UTF-8" />
@@ -457,13 +469,24 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
       <pre id="__preview_error_msg__"></pre>
     </div>
     <script type="module">
+      const __PREVIEW_ID__ = ${previewId};
+      const reportParent = (status, error) => {
+        try {
+          window.parent?.postMessage(
+            { source: 'crux-instant-preview', previewId: __PREVIEW_ID__, status, error },
+            '*'
+          );
+        } catch {}
+      };
       const showError = (err) => {
         const box = document.getElementById('__preview_error__');
         const msg = document.getElementById('__preview_error_msg__');
+        const text = err instanceof Error ? (err.stack || err.message) : String(err);
         if (box && msg) {
           box.style.display = 'block';
-          msg.textContent = err instanceof Error ? (err.stack || err.message) : String(err);
+          msg.textContent = text;
         }
+        reportParent('error', text);
         console.error(err);
       };
 
@@ -709,36 +732,71 @@ function buildReactRuntimePreview(files: ProjectFiles): string {
             if (AppComponent.constructor && AppComponent.constructor.name === 'AsyncFunction') {
               Promise.resolve(AppComponent({})).then((el) => {
                 ReactDOMClient.createRoot(rootEl).render(el);
+                reportParent('ok');
               }).catch(showError);
             } else {
               ReactDOMClient.createRoot(rootEl).render(React.createElement(AppComponent));
+              reportParent('ok');
             }
           }
         } else if (!renderedByEntry && entry && modules[entry]) {
           loadModule(entry);
+          reportParent('ok');
+        } else if (renderedByEntry) {
+          reportParent('ok');
         }
       } catch (err) {
         showError(err);
       }
     </script>
   </body>
-</html>`;
+</html>`,
+  };
 }
 
-export function Preview({ files, headerLeft }: PreviewProps) {
+export function Preview({ files, headerLeft, onRuntimeReport }: PreviewProps) {
   const [previewContent, setPreviewContent] = useState('');
   const [renderKey, setRenderKey] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || data.source !== 'crux-instant-preview') return;
+      onRuntimeReport?.({
+        status: data.status === 'error' ? 'error' : 'ok',
+        error: typeof data.error === 'string' ? data.error : undefined,
+        updatedAt: Date.now(),
+      });
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [onRuntimeReport]);
+
   const generatePreview = useCallback(() => {
     setIsLoading(true);
+    const nextKey = Date.now();
     const staticHtml = buildStaticHtmlPreview(files);
-    const html = staticHtml ?? buildReactRuntimePreview(files);
-    setPreviewContent(html);
-    setRenderKey((k) => k + 1);
+    if (staticHtml !== null) {
+      setPreviewContent(staticHtml);
+      setRenderKey((k) => k + 1);
+      onRuntimeReport?.({ status: 'ok', updatedAt: Date.now() });
+    } else {
+      const built = buildReactRuntimePreview(files, nextKey);
+      setPreviewContent(built.html);
+      setRenderKey((k) => k + 1);
+      if (built.compileError) {
+        onRuntimeReport?.({
+          status: 'error',
+          error: built.compileError.error,
+          filePath: built.compileError.filePath,
+          updatedAt: Date.now(),
+        });
+      }
+    }
     setTimeout(() => setIsLoading(false), 150);
-  }, [files]);
+  }, [files, onRuntimeReport]);
 
   useEffect(() => {
     const timer = setTimeout(() => {

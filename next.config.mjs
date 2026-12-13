@@ -45,7 +45,7 @@ const nextConfig = {
       },
     ];
   },
-  serverExternalPackages: ['@webcontainer/api'],
+  serverExternalPackages: ['@webcontainer/api', 'typescript'],
 };
 
 export default nextConfig;

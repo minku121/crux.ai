@@ -845,7 +845,7 @@ export async function ensureWebContainerRunning(opts: RunContainerOptions): Prom
 
       try {
         await killActiveServerProcess();
-        setRuntimeState({ status: 'booting', error: null, url: null, appType: detected });
+        setRuntimeState({ status: 'booting', error: null, url: null, appType: detected, logs: [] });
         appendRuntimeLog('Booting WebContainer runtime...');
 
         const wc = await getSharedWebContainer();
@@ -901,6 +901,17 @@ export async function ensureWebContainerRunning(opts: RunContainerOptions): Prom
             });
             store.activeProcess = devProc;
             devProc.output.pipeTo(new WritableStream({ write: (d) => appendRuntimeLog(d) })).catch(() => {});
+            void devProc.exit.then((exitCode) => {
+              const s = getStore();
+              if (s.activeProcess === devProc) {
+                s.activeProcess = null;
+                if (exitCode !== 0) {
+                  const errMsg = `Server process "${cmd.join(' ')}" exited with code ${exitCode}`;
+                  setRuntimeState({ status: 'error', error: errMsg });
+                  appendRuntimeLog(`Error: ${errMsg}`);
+                }
+              }
+            });
             break;
           }
 
