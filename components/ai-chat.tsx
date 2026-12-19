@@ -325,6 +325,7 @@ const MODEL_OPTIONS = [
   { id: 'crux-nemotron-super-vl', label: 'Nemotron 3.5 Super VL' },
   { id: 'crux-nemotron-lightning', label: 'Nemotron 3.5 Lightning' },
   { id: 'crux-nemotron-nano-omni', label: 'Nemotron 3 Nano Omni' },
+  { id: 'crux-intellect-4', label: 'Intellect 4' },
 ];
 
 const OPENROUTER_MODEL_IDS = new Set([
@@ -333,6 +334,7 @@ const OPENROUTER_MODEL_IDS = new Set([
   'crux-nemotron-super-vl',
   'crux-nemotron-lightning',
   'crux-nemotron-nano-omni',
+  'crux-intellect-4',
 ]);
 
 const API_KEY_STORAGE = 'crux_gemini_api_key';

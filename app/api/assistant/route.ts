@@ -329,6 +329,11 @@ const CRUX_MODEL_TIERS: Record<
     provider: 'openrouter',
     models: ['nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'],
   },
+  'crux-intellect-4': {
+    label: 'Intellect 4',
+    provider: 'openrouter',
+    models: ['prime-intellect/intellect-4:free'],
+  },
 };
 
 const MODEL_ALIAS_TO_TIER: Record<string, string> = {
@@ -339,6 +344,9 @@ const MODEL_ALIAS_TO_TIER: Record<string, string> = {
   'nvidia/nemotron-3.5-super-vl:free': 'crux-nemotron-super-vl',
   'nvidia/nemotron-3.5-lightning:free': 'crux-nemotron-lightning',
   'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': 'crux-nemotron-nano-omni',
+  'prime-intellect/intellect-4:free': 'crux-intellect-4',
+  'prime-intellect/intellect-4': 'crux-intellect-4',
+  'intellect-4': 'crux-intellect-4',
 };
 
 function resolveModelTier(requested?: string): {
